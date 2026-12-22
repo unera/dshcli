@@ -5,6 +5,17 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+### Added
+- Session archive and restore: `dshcli session archive <session> [--stop]` and
+  `dshcli session unarchive <session>`, MCP tools `session_archive`/`session_unarchive`,
+  native tool commands `archive`/`unarchive`. Archiving an active session is refused as
+  `workspace/session-active` unless `--stop` (`stopActivity: true`) is given; unarchive is
+  idempotent and accepts the full id of a session hidden from the active list. `session_list`
+  rows now carry `archived` (`[archived]` in CLI text output).
+- Error codes from DSH `RemoteError`s now propagate through `tools/call` as tool results
+  (`isError` with `structuredContent.code`).
+
 ## [0.4.1] - 2026-12-22
 ### Added
 - CI (`.github/workflows/ci.yml`, Node 22/24 + Python 3.12: plugin protocol tests, CLI

@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 /** Stable Loader identity; must equal the package name so bundle rows agree. */
 export const name = 'dshcli'
 
-export const VERSION = '0.4.1'
+export const VERSION = '0.5.0'
 
 /** Services the dispatcher touches; every one must be declared here. */
 export const inject = {
@@ -34,6 +34,8 @@ export const inject = {
   attachments: null,
   sessions: null,
   systemPrompt: null,
+  workspaceController: null,
+  workspaceRegistry: null,
 }
 
 export const Config = z.object({
@@ -72,7 +74,8 @@ export const PROMPT_TEXT = `## CLI dshcli
 - \`dshcli session note <sess> "текст"\` — записка от плагина dshcli: не сообщение
   пользователя (source kind dshcli, form notice), но тоже будит сессию и запускает
   ход; \`--no-wake\` — контекстная заметка без пробуждения (доедет на следующем ходу);
-- \`dshcli session cancel <sess>\`, \`dshcli session rename <sess> "заголовок"\`,
+- \`dshcli session cancel <sess>\`, \`dshcli session archive <sess> [--stop]\`,
+  \`dshcli session unarchive <sess>\`, \`dshcli session rename <sess> "заголовок"\`,
   \`dshcli session new "заголовок" [--cwd DIR]\`;
 - \`dshcli cat <sess> [--attachments DIR] [--reasoning] [--all]\` — весь лог сессии;
 - \`dshcli tools list [--session <sess>]\`, \`dshcli tools show <имя>\`,
@@ -83,7 +86,7 @@ export const PROMPT_TEXT = `## CLI dshcli
 - \`dshcli rpc <метод> [params]\`, \`dshcli help [команда]\`.
 
 Тот же набор доступен как встроенный инструмент \`dshcli\` (аргумент \`command\`: ls, show, new,
-rename, message, steer, note, cancel, search, cat, prompt, tools_list, tools_show, tools_call;
+rename, message, steer, note, cancel, archive, unarchive, search, cat, prompt, tools_list, tools_show, tools_call;
 \`session\` по умолчанию — твоя сессия).
 
 \`<sess>\` — полный id, уникальный префикс id или уникальная подстрока заголовка.
@@ -162,8 +165,26 @@ export function createDispatcher (ctx, options = {}) {
     return Array.isArray(value?.items) ? value.items : []
   }
 
+  function archivedSet () {
+    const list = ctx.workspaceRegistry?.archivedSessionIds
+    return new Set(Array.isArray(list) ? list : [])
+  }
+
   function enrich (item) {
-    return { ...item, title: titleOf(item), state: stateOf(item) }
+    return { ...item, title: titleOf(item), state: stateOf(item), archived: archivedSet().has(item.sessionId) }
+  }
+
+  /** Resolve a session ref, falling back to the raw id for archived sessions not in the list. */
+  async function resolveSessionRef (ref) {
+    try {
+      return await resolveSessionId(ref)
+    } catch (error) {
+      if (error instanceof RpcError && error.code === 'session-not-found' && typeof ref === 'string' && ref.trim() !== '') {
+        const raw = ref.trim()
+        if (raw.startsWith('session-') || archivedSet().has(raw)) return raw
+      }
+      throw error
+    }
   }
 
   async function resolveSessionId (ref) {
@@ -452,6 +473,20 @@ export function createDispatcher (ctx, options = {}) {
       return { sessionId, cancelled: value?.accepted === true, accepted: value?.accepted === true }
     },
 
+    async session_archive (params = {}) {
+      const sessionId = await resolveSessionRef(params.sessionId ?? params.session)
+      const request = { sessionId }
+      if (params.stopActivity === true) request.stopActivity = true
+      const value = await ctx.workspaceController.archiveSession(request)
+      return { sessionId, archived: true, archivedSessionIds: value?.archivedSessionIds ?? [] }
+    },
+
+    async session_unarchive (params = {}) {
+      const sessionId = await resolveSessionRef(params.sessionId ?? params.session)
+      const value = await ctx.workspaceController.unarchiveSession({ sessionId })
+      return { sessionId, archived: false, archivedSessionIds: value?.archivedSessionIds ?? [] }
+    },
+
     async session_search (params = {}) {
       const query = typeof params.query === 'string' ? params.query : ''
       if (query.trim() === '') throw new RpcError('bad-request', 'query is required')
@@ -652,6 +687,14 @@ export function createDispatcher (ctx, options = {}) {
       description: 'Cancel the active turn of a session (pending inbox stays).',
       inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
     },
+    session_archive: {
+      description: 'Archive a session (hides it from the active lists; running work refuses the archive unless stopActivity is true).',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, stopActivity: { type: 'boolean', description: 'Stop the turn, subagents, jobs and schedules instead of refusing an active session.' } }, required: ['sessionId'] },
+    },
+    session_unarchive: {
+      description: 'Restore an archived session (idempotent).',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+    },
     session_search: {
       description: 'Search session message content.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -688,6 +731,7 @@ export function createDispatcher (ctx, options = {}) {
     'session.list': 'session_list', 'session.show': 'session_show', 'session.create': 'session_create',
     'session.rename': 'session_rename', 'session.message': 'session_message', 'session.prompt': 'session_message',
     'session.note': 'session_note', 'session.cancel': 'session_cancel', 'session.search': 'session_search',
+    'session.archive': 'session_archive', 'session.unarchive': 'session_unarchive',
     'session.page': 'session_page', 'session.attachment': 'session_attachment', 'prompt.get': 'prompt_get',
     'tool.list': 'tool_list', 'tool.describe': 'tool_describe', 'tool.call': 'tool_call',
   }
@@ -766,10 +810,14 @@ export function createDispatcher (ctx, options = {}) {
         isError: false,
       }
     } catch (error) {
-      if (!(error instanceof RpcError)) throw error
+      const code = error instanceof RpcError
+        ? error.code
+        : (typeof error?.code === 'string' && error.code !== '' ? error.code : null)
+      if (code === null) throw error
+      const message = String(error?.message ?? error)
       return {
-        content: [{ type: 'text', text: `${error.code}: ${error.message}` }],
-        structuredContent: { code: error.code, message: error.message },
+        content: [{ type: 'text', text: `${code}: ${message}` }],
+        structuredContent: { code, message },
         isError: true,
       }
     }
@@ -870,7 +918,7 @@ export const CLI_TOOL_PARAMETERS = {
   properties: {
     command: {
       type: 'string',
-      enum: ['ls', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'search', 'cat', 'prompt', 'tools_list', 'tools_show', 'tools_call'],
+      enum: ['ls', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'archive', 'unarchive', 'search', 'cat', 'prompt', 'tools_list', 'tools_show', 'tools_call'],
       description: 'What to do: ls=list sessions; show=one session; new=create session; rename=set title; message=send user message (wakes session); steer=steer a running turn; note=plugin note (not a user message; wakes unless wake=false); cancel=cancel active turn; search=search session content; cat=full history transcript; prompt=system prompt; tools_list/tools_show/tools_call=agent tools.',
     },
     session: { type: 'string', description: 'Session id, unique id prefix, or unique title substring. Optional: session commands default to YOUR OWN session.' },
@@ -878,6 +926,7 @@ export const CLI_TOOL_PARAMETERS = {
     text: { type: 'string', description: 'message/steer/note: text to send.' },
     mode: { type: 'string', enum: ['queue', 'steer'], description: 'message: queue (default) or steer.' },
     wake: { type: 'boolean', description: 'note: true (default) wakes the session and runs a turn; false queues the note as next-step context without waking.' },
+    stop: { type: 'boolean', description: 'archive: stop the running turn, subagents, jobs and schedules instead of refusing an active session.' },
     cwd: { type: 'string', description: 'new: working directory (exclusive with workspace).' },
     preset: { type: 'string', description: 'new: agent preset, e.g. assistant.' },
     workspace: { type: 'string', description: 'new: workspace id to join.' },
@@ -982,6 +1031,8 @@ export function createCliTool (dispatch) {
       '- steer: steer a running turn at its next step (wakes an idle session).',
       '- note: send a plugin note (source dshcli/notice, NOT a user message). It wakes the session and runs a turn unless wake=false, which queues it as context for the next step without waking.',
       '- cancel: cancel the active turn.',
+      '- archive: archive a session (hidden from active lists); stop=true stops running work instead of refusing.',
+      '- unarchive: restore an archived session (idempotent).',
       '- search: search session message content.',
       '- cat: full session history transcript (reasoning?, all? include extra events).',
       '- prompt: system prompt (global without session; sections=true for attribution).',
@@ -1042,6 +1093,12 @@ export function createCliTool (dispatch) {
         result = await invoke('session_note', params, exec)
       } else if (command === 'cancel') {
         result = await invoke('session_cancel', { sessionId: needSession() }, exec)
+      } else if (command === 'archive') {
+        const params = { sessionId: needSession() }
+        if (args.stop === true) params.stopActivity = true
+        result = await invoke('session_archive', params, exec)
+      } else if (command === 'unarchive') {
+        result = await invoke('session_unarchive', { sessionId: needSession() }, exec)
       } else if (command === 'search') {
         const query = typeof args.query === 'string' ? args.query : ''
         if (query.trim() === '') throw new Error('bad-request: query is required')

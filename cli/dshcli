@@ -7,14 +7,14 @@ import net from 'node:net'
 import readline from 'node:readline'
 import YAML from 'yaml'
 
-const VERSION = '0.4.1'
+const VERSION = '0.5.0'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const I18N = JSON.parse(readFileSync(join(HERE, 'help.json'), 'utf8'))
 
 const IMAGE_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
 const TOP_COMMANDS = ['ls', 'session', 'tools', 'cat', 'prompt', 'watch', 'ping', 'rpc', 'completion', 'mcp', 'help']
-const SESSION_SUBCOMMANDS = ['list', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'search']
+const SESSION_SUBCOMMANDS = ['list', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'archive', 'unarchive', 'search']
 const TOOLS_SUBCOMMANDS = ['list', 'show', 'call']
 const EVENTS_FALLBACK = ['session.created', 'session.disposed', 'agent.created', 'agent.disposed',
   'agent.status', 'session.title', 'session.message', 'tool.result']
@@ -442,7 +442,8 @@ function renderSessionLine (item) {
   const title = item.title || (item.projections && item.projections.values && item.projections.values.title) || '-'
   const cwd = item.cwd || ''
   const state = textState(item).padEnd(4)
-  return `${state}  ${item.sessionId}  ${title}${cwd ? `  [${cwd}]` : ''}`
+  const archived = item.archived === true ? ' [archived]' : ''
+  return `${state}  ${item.sessionId}  ${title}${archived}${cwd ? `  [${cwd}]` : ''}`
 }
 
 function renderContent (content) {
@@ -634,6 +635,42 @@ async function cmdSessionCancel (opts, argv) {
   }
   if (opts.output !== 'text') emit(result, opts.output)
   else console.log(result.cancelled ? `ok ${result.sessionId} cancelled` : `ok ${result.sessionId}`)
+  return 0
+}
+
+async function cmdSessionArchive (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { '--stop': ['stop', 'bool'] })
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session archive <session> [--stop]')
+  const params = { sessionId }
+  if (options.stop || payload.stop === true || payload.stopActivity === true) params.stopActivity = true
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.callTool('session_archive', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(`ok ${result.sessionId} archived`)
+  return 0
+}
+
+async function cmdSessionUnarchive (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session unarchive <session>')
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.callTool('session_unarchive', { sessionId })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(`ok ${result.sessionId} unarchived`)
   return 0
 }
 
@@ -1143,6 +1180,7 @@ function optionCandidates (positionals) {
   const sub = positionals[1] ?? null
   if (cmd === 'session' && sub === 'new') opts.push('--cwd', '-c', '--preset', '--workspace')
   if (cmd === 'session' && sub === 'note') opts.push('--no-wake')
+  if (cmd === 'session' && sub === 'archive') opts.push('--stop')
   if (cmd === 'session' && (sub === 'message' || sub === 'steer')) opts.push('--mode')
   if (cmd === 'tools') {
     opts.push('--session', '-s')
@@ -1364,6 +1402,8 @@ async function main (argv) {
     if (sub === 'steer') return await cmdSessionMessage(opts, subArgs, 'steer')
     if (sub === 'note') return await cmdSessionNote(opts, subArgs)
     if (sub === 'cancel') return await cmdSessionCancel(opts, subArgs)
+    if (sub === 'archive') return await cmdSessionArchive(opts, subArgs)
+    if (sub === 'unarchive') return await cmdSessionUnarchive(opts, subArgs)
     if (sub === 'search') return await cmdSessionSearch(opts, subArgs)
     die(`unknown session command: ${sub}`)
   }

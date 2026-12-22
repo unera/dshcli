@@ -31,6 +31,20 @@ const items = [
   { sessionId: 'session-bbb', updatedAt: 1, running: true, agentAvailable: true, blank: false, cwd: '/var/tmp', projections: { asOfSeq: 3, values: { title: 'Beta' } } },
 ]
 const registeredTools = []
+const archivedIds = new Set()
+const workspaceController = {
+  async archiveSession (request) {
+    if (request.sessionId === 'session-aaa' && request.stopActivity !== true) {
+      throw Object.assign(new Error('session session-aaa has running work'), { code: 'workspace/session-active' })
+    }
+    archivedIds.add(request.sessionId)
+    return { archivedSessionIds: [...archivedIds] }
+  },
+  async unarchiveSession (request) {
+    archivedIds.delete(request.sessionId)
+    return { archivedSessionIds: [...archivedIds] }
+  },
+}
 const tools = {
   register (definition) {
     registeredTools.push(definition)
@@ -130,6 +144,8 @@ const ctx = {
   emit (event, data) { for (const cb of listeners.get(event) ?? []) cb(data) },
   provide () { return () => {} },
   systemPrompt,
+  workspaceController,
+  workspaceRegistry: { get archivedSessionIds () { return [...archivedIds] } },
   tools,
   sessionController,
   agents: { get: (id) => (id === 'session-aaa' ? fakeAgent : undefined) },

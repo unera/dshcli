@@ -81,6 +81,8 @@ dshcli session steer <session> "..."                 # = message --mode steer
 dshcli session note <session> "note"                # plugin note (not a user message), wakes
 dshcli session note <session> --no-wake "..."       # next-step context only, no wake
 dshcli session cancel <session>
+dshcli session archive <session> [--stop] # archive (hides from active lists); --stop stops running work
+dshcli session unarchive <session>        # restore from the archive (idempotent)
 dshcli session search "query"
 ```
 
@@ -88,6 +90,13 @@ dshcli session search "query"
 `workspaceId`/`workspace` (exclusive with `cwd`), `sessionId` to reuse a blank session.
 CLI-created sessions emit `dshcli/session-bind` (`transport: "cli"`), which `dsh-assistants`
 remembers for its `transport=cli` rules.
+
+`session archive` (`session_archive`): `sessionId`, `stopActivity` (`--stop`). Archiving a
+session with running work (turn, subagents, jobs, schedules) is refused with
+`workspace/session-active` unless `--stop` is given; returns
+`{sessionId, archived: true, archivedSessionIds}`. `session unarchive` (`session_unarchive`)
+restores it (idempotent; accepts the full id of a session hidden from the active list). `ls`
+marks archived rows with `archived: true` (`[archived]` in text).
 
 `session message` (`session_message`, alias `session.prompt`): `sessionId`, `text` (or
 `content`), `mode: queue|steer`. Returns `{sessionId, mode, accepted, messageId, turn, queued}`:
@@ -190,7 +199,8 @@ no shell and no child process:
 ```
 
 Commands (`command`): `ls`, `show`, `new`, `rename`, `message`, `steer`, `note`, `cancel`,
-`search`, `cat`, `prompt`, `tools_list`, `tools_show`, `tools_call`. `session` accepts a full
+`archive` (with `stop: true`), `unarchive`, `search`, `cat`, `prompt`, `tools_list`,
+`tools_show`, `tools_call`. `session` accepts a full
 id, a unique prefix or a title substring and **defaults to the calling agent's session**
 (`exec.agent.session.id`), so `show`, `note`, `cancel`, `cat`, `tools_call` work on your own
 session without an id. `cat` returns a text transcript, `prompt` the prompt text (or sections
@@ -210,7 +220,7 @@ pipelined on one connection. The CLI is a thin wrapper over this protocol.
 Standard MCP methods:
 - `initialize` → `{protocolVersion, capabilities: {tools, resources: {subscribe: true}, prompts}, serverInfo: {name: "dshcli", version}}`; then the notification `notifications/initialized`;
 - `ping` → `{}`;
-- `tools/list` → `{tools: [{name, description, inputSchema}]}` — tools `session_list`, `session_show`, `session_create`, `session_rename`, `session_message`, `session_note`, `session_cancel`, `session_search`, `session_page`, `session_attachment`, `prompt_get`, `tool_list`, `tool_describe`, `tool_call`;
+- `tools/list` → `{tools: [{name, description, inputSchema}]}` — tools `session_list`, `session_show`, `session_create`, `session_rename`, `session_message`, `session_note`, `session_cancel`, `session_archive`, `session_unarchive`, `session_search`, `session_page`, `session_attachment`, `prompt_get`, `tool_list`, `tool_describe`, `tool_call`;
 - `tools/call` `{name, arguments}` → `{content: [{type: "text", text: JSON}], structuredContent: <result>, isError}` — tool execution errors come back as `isError: true` with `structuredContent: {code, message}`, while unknown tool names and malformed requests are JSON-RPC errors;
 - `resources/list` — one resource per session: `dshcli://session/<sessionId>`;
 - `resources/templates/list` — `dshcli://session/{sessionId}` (summary), `.../{sessionId}/history` (raw events), `.../{sessionId}/prompt` (prompt text);
@@ -279,7 +289,7 @@ same events as `notifications/dshcli/event` frames (`session.created`, `session.
 ```sh
 npm install
 node test/test.mjs            # plugin protocol + MCP surface + native tool (fake ctx)
-python3 test/cli_test.py      # CLI end-to-end + dshcli mcp bridge against a fake host (~185 checks)
+python3 test/cli_test.py      # CLI end-to-end + dshcli mcp bridge against a fake host (~200 checks)
 node test/serve-fake.mjs /tmp/x.sock   # fake host for manual CLI experiments
 ```
 

@@ -17,6 +17,7 @@ const calls = []
 const emitted = []
 const extraEvents = []
 const registeredTools = []
+const archivedIds = new Set()
 
 const fakeAgent = {
   id: 'session-aaa',
@@ -106,6 +107,22 @@ const sessionController = {
   },
 }
 
+const workspaceController = {
+  async archiveSession (request) {
+    calls.push({ archiveSession: request })
+    if (request.sessionId === 'session-aaa' && request.stopActivity !== true) {
+      throw Object.assign(new Error('session session-aaa has running work'), { code: 'workspace/session-active' })
+    }
+    archivedIds.add(request.sessionId)
+    return { archivedSessionIds: [...archivedIds] }
+  },
+  async unarchiveSession (request) {
+    calls.push({ unarchiveSession: request })
+    archivedIds.delete(request.sessionId)
+    return { archivedSessionIds: [...archivedIds] }
+  },
+}
+
 let registeredSection = null
 const systemPrompt = {
   async assemble (context) {
@@ -145,6 +162,8 @@ const ctx = {
     return () => {}
   },
   systemPrompt,
+  workspaceController,
+  workspaceRegistry: { get archivedSessionIds () { return [...archivedIds] } },
   tools,
   sessionController,
   agents: { get: (id) => (id === 'session-aaa' ? fakeAgent : undefined) },
@@ -469,6 +488,29 @@ try {
   assert.equal(closed, 'closed', 'close resolves with an open client connection')
   assert.equal(existsSync(secondPath), false, 'socket file removed on close')
 
+  // ---- archive / unarchive ----
+  assert.equal(list.result.items[0].archived, false, 'list rows carry archived flag')
+  const busyArchive = await c.request('session.archive', { sessionId: 'session-aaa' })
+  assert.equal(busyArchive.ok, false, 'active session refuses archive without stop')
+  assert.equal(busyArchive.error.code, 'workspace/session-active')
+  const archived = await c.request('session.archive', { sessionId: 'session-aaa', stopActivity: true })
+  assert.equal(archived.ok, true)
+  assert.equal(archived.result.archived, true)
+  assert.ok(archived.result.archivedSessionIds.includes('session-aaa'))
+  assert.deepEqual(calls.filter(x => x.archiveSession).at(-1).archiveSession, { sessionId: 'session-aaa', stopActivity: true })
+  const listArchived = await c.request('session.list')
+  assert.equal(listArchived.result.items[0].archived, true)
+  const unarchived = await c.request('session.unarchive', { sessionId: 'session-aaa' })
+  assert.equal(unarchived.ok, true)
+  assert.equal(unarchived.result.archived, false)
+  assert.ok(!unarchived.result.archivedSessionIds.includes('session-aaa'))
+  // Unarchive by a full id that is not in the list (archived session fallback).
+  const unarchiveRaw = await c.request('session.unarchive', { sessionId: 'session-hidden-1' })
+  assert.equal(unarchiveRaw.ok, true)
+  assert.deepEqual(calls.find(x => x.unarchiveSession && x.unarchiveSession.sessionId === 'session-hidden-1').unarchiveSession, { sessionId: 'session-hidden-1' })
+  const listAfter = await c.request('session.list')
+  assert.equal(listAfter.result.items[0].archived, false)
+
   // ---- native model-facing tool `dshcli` ----
   const dshcliTool = registeredTools.find(t => t.name === 'dshcli')
   assert.ok(dshcliTool, 'dshcli tool registered')
@@ -494,6 +536,13 @@ try {
 
   const toolCancel = await dshcliTool.execute({ command: 'cancel' }, execCtx)
   assert.equal(toolCancel.result.cancelled, true)
+
+  const toolArchiveErr = await dshcliTool.execute({ command: 'archive' }, execCtx).then(() => null, error => error)
+  assert.ok(toolArchiveErr instanceof Error && toolArchiveErr.message.includes('workspace/session-active'))
+  const toolArchive = await dshcliTool.execute({ command: 'archive', stop: true }, execCtx)
+  assert.equal(toolArchive.result.archived, true)
+  const toolUnarchive = await dshcliTool.execute({ command: 'unarchive' }, execCtx)
+  assert.equal(toolUnarchive.result.archived, false)
 
   const toolSearch = await dshcliTool.execute({ command: 'search', query: 'hit' }, execCtx)
   assert.equal(toolSearch.result.items[0].snippet, 'hit hit')
