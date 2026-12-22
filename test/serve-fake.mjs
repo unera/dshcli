@@ -30,7 +30,12 @@ const items = [
   { sessionId: 'session-aaa', updatedAt: 2, running: false, agentAvailable: true, blank: false, cwd: '/tmp', projections: { asOfSeq: 7, values: { title: 'Alpha' } } },
   { sessionId: 'session-bbb', updatedAt: 1, running: true, agentAvailable: true, blank: false, cwd: '/var/tmp', projections: { asOfSeq: 3, values: { title: 'Beta' } } },
 ]
+const registeredTools = []
 const tools = {
+  register (definition) {
+    registeredTools.push(definition)
+    return () => {}
+  },
   getAll (scope) {
     const base = [{ name: 'echo', description: 'Echo the text back', parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }]
     return scope === fakeAgent ? [...base, { name: 'scoped', description: 'Only with a session', parameters: { type: 'object', properties: {} } }] : base
@@ -42,6 +47,18 @@ const tools = {
   },
   async execute (input) {
     const call = input.calls[0]
+    const registered = registeredTools.find(def => def.name === call.name)
+    if (registered) {
+      let args = {}
+      try { args = JSON.parse(call.arguments || '{}') } catch {}
+      try {
+        const value = await registered.execute(args, { agent: input.agent, signal: input.signal })
+        const content = registered.output.render(args, value)
+        return { results: [{ callId: call.id, result: { isError: false, content, value } }], additionalContexts: [], concluded: false }
+      } catch (error) {
+        return { results: [{ callId: call.id, result: { isError: true, error: { message: String(error?.message ?? error), info: { name: 'Error', code: 'TOOL_ERROR' } }, content: [{ type: 'text', text: String(error?.message ?? error) }] } }], additionalContexts: [], concluded: false }
+      }
+    }
     if (call.name !== 'echo' && call.name !== 'scoped') {
       return { results: [{ callId: call.id, result: { isError: true, error: { message: `unknown tool "${call.name}"`, info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' } }, content: [{ type: 'text', text: `unknown tool "${call.name}"` }] } }], additionalContexts: [], concluded: false }
     }

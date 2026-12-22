@@ -236,6 +236,31 @@ Claude Desktop и т.п.) может запустить `dshcli mcp` и полу
 Пример конфигурации MCP-сервера: команда `dshcli`, аргументы `["mcp"]` (сокет — из
 `DSHCLI_SOCKET` или `~/.dshcli.sock`).
 
+## Инструмент модели `dshcli`
+
+Плагин регистрирует в `ctx.tools` один модель-фейсинг инструмент **`dshcli`** — тот же набор
+команд, что у CLI, но нативно (без shell и без дочернего процесса):
+
+```json
+{"command": "ls"}
+{"command": "note", "text": "проверь почту", "wake": false}
+{"command": "message", "session": "4af9b299", "text": "продолжай"}
+{"command": "cat", "reasoning": true}
+{"command": "tools_call", "name": "read", "arguments": {"file_path": "/etc/hostname"}}
+```
+
+Команды (`command`): `ls`, `show`, `new`, `rename`, `message`, `steer`, `note`, `cancel`,
+`search`, `cat`, `prompt`, `tools_list`, `tools_show`, `tools_call`. `session` — полный id,
+уникальный префикс или подстрока заголовка; **по умолчанию берётся сессия вызывающего агента**
+(`exec.agent.session.id`), так что `dshcli("show")`, `dshcli("note"...)`, `dshcli("cat")` работают
+со своей сессией без указания id. `cat` возвращает текстовый транскрипт, `prompt` — текст
+промпта (или секции при `sections: true`), остальные — JSON-результат. Ошибки — обычным
+исключением инструмента (isError).
+
+Рекурсия возможна (`tools_call` может вызвать и сам `dshcli`, и любой другой инструмент), как и
+доступ к чужим сессиям, если указать их id явно: ограничений пока нет — это модель поведения
+владельца, как и у CLI через bash.
+
 ## Хуки для плагинов DSH
 
 Плагин предоставляет сервис `dshcli` (cordis: `inject = { dshcli: null }`):
@@ -269,7 +294,7 @@ ctx.inject(['dshcli'], (ctx) => {
 
 ```sh
 node test/test.mjs                 # протокол плагина на фейковом ctx (~80 проверок)
-python3 test/cli_test.py           # CLI end-to-end против фейкового хоста (~178 проверок, включая mcp-мост; сам тест на Python)
+python3 test/cli_test.py           # CLI end-to-end против фейкового хоста (~185 проверок, включая mcp-мост и тул dshcli; сам тест на Python)
 node test/serve-fake.mjs /tmp/x.sock   # фейковый хост для ручных проверок CLI
 ```
 

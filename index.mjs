@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 /** Stable Loader identity; must equal the package name so bundle rows agree. */
 export const name = 'dshcli'
 
-export const VERSION = '0.3.0'
+export const VERSION = '0.4.0'
 
 /** Services the dispatcher touches; every one must be declared here. */
 export const inject = {
@@ -81,6 +81,10 @@ export const PROMPT_TEXT = `## CLI dshcli
 - \`dshcli watch [событие...]\` — поток хуков (session.created, agent.status,
   session.title, session.message, tool.result и др.);
 - \`dshcli rpc <метод> [params]\`, \`dshcli help [команда]\`.
+
+Тот же набор доступен как встроенный инструмент \`dshcli\` (аргумент \`command\`: ls, show, new,
+rename, message, steer, note, cancel, search, cat, prompt, tools_list, tools_show, tools_call;
+\`session\` по умолчанию — твоя сессия).
 
 \`<sess>\` — полный id, уникальный префикс id или уникальная подстрока заголовка.
 Типовой приём для фоновых программ: вызвать \`dshcli session note <эта-сессия> "текст"\`,
@@ -858,6 +862,257 @@ export function createDispatcher (ctx, options = {}) {
   }
 }
 
+/** Model-facing tool `dshcli`: the CLI's command set as one native DSH tool. */
+export const CLI_TOOL_NAME = 'dshcli'
+
+export const CLI_TOOL_PARAMETERS = {
+  type: 'object',
+  properties: {
+    command: {
+      type: 'string',
+      enum: ['ls', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'search', 'cat', 'prompt', 'tools_list', 'tools_show', 'tools_call'],
+      description: 'What to do: ls=list sessions; show=one session; new=create session; rename=set title; message=send user message (wakes session); steer=steer a running turn; note=plugin note (not a user message; wakes unless wake=false); cancel=cancel active turn; search=search session content; cat=full history transcript; prompt=system prompt; tools_list/tools_show/tools_call=agent tools.',
+    },
+    session: { type: 'string', description: 'Session id, unique id prefix, or unique title substring. Optional: session commands default to YOUR OWN session.' },
+    title: { type: 'string', description: 'new/rename: session title.' },
+    text: { type: 'string', description: 'message/steer/note: text to send.' },
+    mode: { type: 'string', enum: ['queue', 'steer'], description: 'message: queue (default) or steer.' },
+    wake: { type: 'boolean', description: 'note: true (default) wakes the session and runs a turn; false queues the note as next-step context without waking.' },
+    cwd: { type: 'string', description: 'new: working directory (exclusive with workspace).' },
+    preset: { type: 'string', description: 'new: agent preset, e.g. assistant.' },
+    workspace: { type: 'string', description: 'new: workspace id to join.' },
+    query: { type: 'string', description: 'search: query text.' },
+    reasoning: { type: 'boolean', description: 'cat: include reasoning blocks.' },
+    all: { type: 'boolean', description: 'cat: include bookkeeping events (turns, steps, jobs, ...).' },
+    max: { type: 'integer', description: 'cat: max messages per history page (default 200).' },
+    sections: { type: 'boolean', description: 'prompt: return per-section breakdown instead of only the prompt text.' },
+    name: { type: 'string', description: 'tools_show/tools_call: agent tool name.' },
+    arguments: { type: 'object', description: 'tools_call: JSON arguments for the agent tool.', additionalProperties: true },
+  },
+  required: ['command'],
+  additionalProperties: false,
+}
+
+const CLI_TOOL_OUTPUT = {
+  type: 'object',
+  properties: {
+    command: { type: 'string' },
+    result: {},
+  },
+  required: ['command', 'result'],
+  additionalProperties: false,
+}
+
+function renderTranscript (events, saved, showReasoning, showAll, headerTitle) {
+  const lines = []
+  let seenTitle = headerTitle
+  const textOf = (blocks) => (blocks || []).map((block) => {
+    if (block && typeof block === 'object' && block.type === 'text') return String(block.text ?? '')
+    return JSON.stringify(block)
+  }).join('\n')
+  for (const event of events) {
+    const etype = event.type
+    const data = event.data || {}
+    if (etype === 'session/title') {
+      const title = data.title ?? ''
+      if (title === seenTitle) continue
+      seenTitle = title
+      lines.push(`# title: ${title}`)
+    } else if (etype === 'user/message') {
+      lines.push('', '== user ==', ...String(textOf(data.content)).split('\n'))
+    } else if (etype === 'assistant/message') {
+      const message = data.message && typeof data.message === 'object' ? data.message : {}
+      const blocks = Array.isArray(message.content) ? message.content : (Array.isArray(data.content) ? data.content : [])
+      lines.push('', '== assistant ==')
+      for (const block of blocks) {
+        if (block && typeof block === 'object' && block.type === 'reasoning') {
+          if (showReasoning) lines.push('[reasoning] ' + String(block.text ?? ''))
+          continue
+        }
+        lines.push(...String(textOf([block])).split('\n'))
+      }
+    } else if (etype === 'tool/call') {
+      lines.push('', `-- tool call ${data.name} --`)
+      let args = data.arguments
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args) } catch {}
+      }
+      if (args !== null && typeof args === 'object') lines.push(JSON.stringify(args, null, 1))
+      else if (args !== undefined && args !== null) lines.push(String(args))
+    } else if (etype === 'tool/result') {
+      const message = data.message && typeof data.message === 'object' ? data.message : {}
+      const isError = Boolean(message.isError) || Boolean(data.isError)
+      lines.push(`-- tool result${isError ? ' (error)' : ''} --`)
+      lines.push(...String(textOf(message.content)).split('\n'))
+    } else if (showAll) {
+      lines.push(`[${event.seq}] ${etype} ${JSON.stringify(data)}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Build the `dshcli` tool definition: one model-facing entry point over the
+ * same dispatcher the socket and CLI use.
+ * @param dispatch - the host dispatcher from {@link createDispatcher}.
+ */
+export function createCliTool (dispatch) {
+  async function invoke (toolName, args, exec) {
+    const response = await dispatch('tools/call', { name: toolName, arguments: args }, {
+      signal: exec?.signal ?? new AbortController().signal,
+    })
+    if (response && response.isError === true) {
+      const structured = response.structuredContent || {}
+      throw new Error(`${structured.code || 'error'}: ${structured.message || 'tool call failed'}`)
+    }
+    return response ? response.structuredContent : null
+  }
+
+  return {
+    name: CLI_TOOL_NAME,
+    description: [
+      'Control this DSH host: sessions, messages, notes and agent tools (the dshcli CLI as a tool).',
+      '',
+      'Commands (put the name in `command`):',
+      '- ls: list sessions (id, state, title, cwd).',
+      '- show: one session summary. Session defaults to your own.',
+      '- new: create a session; optional title, cwd, preset, workspace.',
+      '- rename: set a session title.',
+      '- message: send a user message to a session (wakes it; returns turn, messageId).',
+      '- steer: steer a running turn at its next step (wakes an idle session).',
+      '- note: send a plugin note (source dshcli/notice, NOT a user message). It wakes the session and runs a turn unless wake=false, which queues it as context for the next step without waking.',
+      '- cancel: cancel the active turn.',
+      '- search: search session message content.',
+      '- cat: full session history transcript (reasoning?, all? include extra events).',
+      '- prompt: system prompt (global without session; sections=true for attribution).',
+      '- tools_list / tools_show / tools_call: inspect and invoke agent tools (arguments is the JSON object for tools_call; session defaults to your own).',
+      '',
+      'Any `session` may be a full id, a unique id prefix or a unique title substring; session commands default to YOUR session when it is omitted.',
+    ].join('\n'),
+    parameters: CLI_TOOL_PARAMETERS,
+    output: {
+      schema: CLI_TOOL_OUTPUT,
+      render: (args, value) => {
+        const result = value && typeof value === 'object' ? value.result : value
+        if (args && args.command === 'cat' && result && typeof result.text === 'string') {
+          return [{ type: 'text', text: result.text }]
+        }
+        if (args && args.command === 'prompt' && result && typeof result.prompt === 'string' && args.sections !== true) {
+          return [{ type: 'text', text: result.prompt }]
+        }
+        return [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }]
+      },
+    },
+    async execute (args, exec) {
+      const command = typeof args?.command === 'string' ? args.command : ''
+      if (command === '') throw new Error('bad-request: command is required')
+      const callerSession = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+      const explicit = typeof args.session === 'string' && args.session.trim() !== '' ? args.session.trim() : null
+      const sessionRef = explicit ?? callerSession
+      const needSession = () => {
+        if (sessionRef === null || sessionRef === '') throw new Error('bad-request: session is required (set session; no calling session is available)')
+        return sessionRef
+      }
+      let result
+      if (command === 'ls') {
+        result = await invoke('session_list', {}, exec)
+      } else if (command === 'show') {
+        result = await invoke('session_show', { sessionId: needSession() }, exec)
+      } else if (command === 'new') {
+        const params = {}
+        if (typeof args.title === 'string' && args.title.trim() !== '') params.title = args.title.trim()
+        if (typeof args.cwd === 'string' && args.cwd !== '') params.cwd = args.cwd
+        if (typeof args.preset === 'string' && args.preset !== '') params.agentPreset = args.preset
+        if (typeof args.workspace === 'string' && args.workspace !== '') params.workspaceId = args.workspace
+        result = await invoke('session_create', params, exec)
+      } else if (command === 'rename') {
+        const title = typeof args.title === 'string' ? args.title.trim() : ''
+        if (title === '') throw new Error('bad-request: title is required')
+        result = await invoke('session_rename', { sessionId: needSession(), title }, exec)
+      } else if (command === 'message' || command === 'steer') {
+        const text = typeof args.text === 'string' ? args.text : ''
+        if (text.trim() === '') throw new Error('bad-request: text is required')
+        const mode = command === 'steer' ? 'steer' : (args.mode === 'steer' ? 'steer' : 'queue')
+        result = await invoke('session_message', { sessionId: needSession(), text, mode }, exec)
+      } else if (command === 'note') {
+        const text = typeof args.text === 'string' ? args.text : ''
+        if (text.trim() === '') throw new Error('bad-request: text is required')
+        const params = { sessionId: needSession(), text }
+        if (args.wake === false) params.wake = false
+        result = await invoke('session_note', params, exec)
+      } else if (command === 'cancel') {
+        result = await invoke('session_cancel', { sessionId: needSession() }, exec)
+      } else if (command === 'search') {
+        const query = typeof args.query === 'string' ? args.query : ''
+        if (query.trim() === '') throw new Error('bad-request: query is required')
+        result = await invoke('session_search', { query }, exec)
+      } else if (command === 'prompt') {
+        const params = {}
+        if (explicit !== null) params.sessionId = explicit
+        else if (args.sections === true && callerSession !== null) params.sessionId = callerSession
+        result = await invoke('prompt_get', params, exec)
+      } else if (command === 'tools_list') {
+        const params = {}
+        if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
+        result = await invoke('tool_list', params, exec)
+      } else if (command === 'tools_show') {
+        const name = typeof args.name === 'string' ? args.name : ''
+        if (name === '') throw new Error('bad-request: name is required')
+        const params = { name }
+        if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
+        result = await invoke('tool_describe', params, exec)
+      } else if (command === 'tools_call') {
+        const name = typeof args.name === 'string' ? args.name : ''
+        if (name === '') throw new Error('bad-request: name is required')
+        const toolArgs = args.arguments === undefined || args.arguments === null ? {} : args.arguments
+        const params = { name, arguments: toolArgs }
+        if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
+        result = await invoke('tool_call', params, exec)
+      } else if (command === 'cat') {
+        const ref = needSession()
+        const shown = await invoke('session_show', { sessionId: ref }, exec)
+        const item = shown?.item || {}
+        const sessionId = item.sessionId || ref
+        const maxMessages = Number.isInteger(args.max) && args.max > 0 ? args.max : 200
+        let through
+        let before
+        const chunks = []
+        for (;;) {
+          const params = { sessionId, maxMessages }
+          if (through !== undefined) params.throughSeq = through
+          if (before !== undefined) params.beforeSeq = before
+          const page = await invoke('session_page', params, exec)
+          const records = Array.isArray(page?.records) ? page.records : []
+          if (through === undefined && page?.cursor !== undefined && page?.cursor !== null) through = page.cursor
+          chunks.push(records)
+          const seqs = records.filter(record => record?.type === 'event' && Number.isInteger(record?.event?.seq)).map(record => record.event.seq)
+          if (page?.hasMore !== true || seqs.length === 0) break
+          before = Math.min(...seqs)
+          if (before <= 0) break
+        }
+        const records = []
+        for (let index = chunks.length - 1; index >= 0; index--) records.push(...chunks[index])
+        const seen = new Set()
+        const events = []
+        for (const record of records) {
+          if (!record || record.type !== 'event' || !record.event) continue
+          if (seen.has(record.event.seq)) continue
+          seen.add(record.event.seq)
+          events.push(record.event)
+        }
+        result = {
+          sessionId,
+          title: item.title ?? null,
+          text: renderTranscript(events, {}, args.reasoning === true, args.all === true, item.title ?? null),
+        }
+      } else {
+        throw new Error(`bad-request: unknown command ${JSON.stringify(command)}`)
+      }
+      return { command, result: result === undefined ? null : result }
+    },
+  }
+}
+
 /** One live socket connection: newline-delimited JSON-RPC 2.0 (MCP) framing. */
 export function createSocketServer (ctx, options = {}) {
   const socketPath = options.socketPath
@@ -1011,6 +1266,7 @@ export function createSocketServer (ctx, options = {}) {
     server,
     socketPath,
     hooks,
+    dispatch,
     fire: callHooks,
     on (event, listener) {
       if (typeof listener !== 'function') throw new TypeError('hook listener must be a function')
@@ -1162,6 +1418,12 @@ export function apply (ctx, config = {}) {
     },
   }), `${name}: prompt section`)
 
+  // Model-facing tool: the CLI command set as one native DSH tool.
+  ctx.effect(() => {
+    const dispose = ctx.tools.register(createCliTool(server.dispatch))
+    return () => { try { dispose() } catch {} }
+  }, `${name}: tool`)
+
   // The `dshcli` service: in-process hooks for other plugins.
   ctx.effect(() => ctx.provide('dshcli', {
     version: VERSION,
@@ -1173,4 +1435,4 @@ export function apply (ctx, config = {}) {
   }), `${name}: service`)
 }
 
-export default Object.freeze({ name, inject, apply, Config, VERSION, EVENTS, RpcError, resolveSocketPath, createDispatcher, createSocketServer })
+export default Object.freeze({ name, inject, apply, Config, VERSION, EVENTS, RpcError, resolveSocketPath, createDispatcher, createSocketServer, createCliTool, CLI_TOOL_NAME })

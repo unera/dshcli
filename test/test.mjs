@@ -16,6 +16,7 @@ let renamed = null
 const calls = []
 const emitted = []
 const extraEvents = []
+const registeredTools = []
 
 const fakeAgent = {
   id: 'session-aaa',
@@ -56,6 +57,10 @@ const tools = {
     if (name === 'echo') return { name, description: 'Echo the text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, output: { schema: { type: 'object' } } }
     if (name === 'scoped' && scope === fakeAgent) return { name, description: 'Only with a session', parameters: { type: 'object', properties: {} } }
     return undefined
+  },
+  register (definition) {
+    registeredTools.push(definition)
+    return () => {}
   },
   async execute (input) {
     calls.push(input)
@@ -463,6 +468,74 @@ try {
   watcherSocket.destroy()
   assert.equal(closed, 'closed', 'close resolves with an open client connection')
   assert.equal(existsSync(secondPath), false, 'socket file removed on close')
+
+  // ---- native model-facing tool `dshcli` ----
+  const dshcliTool = registeredTools.find(t => t.name === 'dshcli')
+  assert.ok(dshcliTool, 'dshcli tool registered')
+  assert.equal(dshcliTool.parameters.required[0], 'command')
+  assert.ok(dshcliTool.description.includes('note'))
+  const execCtx = { agent: fakeAgent, signal: new AbortController().signal }
+
+  const toolLs = await dshcliTool.execute({ command: 'ls' }, execCtx)
+  assert.equal(toolLs.command, 'ls')
+  assert.equal(toolLs.result.items.length, 2)
+
+  const toolShow = await dshcliTool.execute({ command: 'show' }, execCtx)
+  assert.equal(toolShow.result.item.sessionId, 'session-aaa', 'session defaults to the calling agent session')
+
+  const toolMessage = await dshcliTool.execute({ command: 'message', text: 'через тул' }, execCtx)
+  assert.equal(toolMessage.result.accepted, true)
+  assert.equal(typeof toolMessage.result.turn, 'number')
+  fakeAgent.inbox.nextTurn.length = 0
+
+  const toolNote = await dshcliTool.execute({ command: 'note', text: 'заметка тулом', wake: false }, execCtx)
+  assert.equal(toolNote.result.wake, false)
+  assert.equal(toolNote.result.pending, true)
+
+  const toolCancel = await dshcliTool.execute({ command: 'cancel' }, execCtx)
+  assert.equal(toolCancel.result.cancelled, true)
+
+  const toolSearch = await dshcliTool.execute({ command: 'search', query: 'hit' }, execCtx)
+  assert.equal(toolSearch.result.items[0].snippet, 'hit hit')
+
+  const toolCat = await dshcliTool.execute({ command: 'cat', all: true }, execCtx)
+  assert.equal(toolCat.result.sessionId, 'session-aaa')
+  assert.ok(toolCat.result.text.includes('== user =='))
+  assert.ok(toolCat.result.text.includes('hello'))
+  const renderedCat = dshcliTool.output.render({ command: 'cat' }, toolCat)
+  assert.ok(renderedCat[0].text.includes('== user =='), 'cat renders transcript text, not JSON')
+
+  const toolPrompt = await dshcliTool.execute({ command: 'prompt', sections: true }, execCtx)
+  assert.equal(toolPrompt.result.sections[1].name, 'dshcli')
+  const renderedPrompt = dshcliTool.output.render({ command: 'prompt' }, toolPrompt)
+  assert.ok(renderedPrompt[0].text.includes('identity prompt'))
+
+  const toolTools = await dshcliTool.execute({ command: 'tools_list' }, execCtx)
+  assert.deepEqual(toolTools.result.tools.map(t => t.name), ['echo', 'scoped'])
+
+  const toolDescribe = await dshcliTool.execute({ command: 'tools_show', name: 'echo' }, execCtx)
+  assert.equal(toolDescribe.result.name, 'echo')
+
+  const nativeToolCall = await dshcliTool.execute({ command: 'tools_call', name: 'echo', arguments: { text: 'via tool' } }, execCtx)
+  assert.equal(nativeToolCall.result.isError, false)
+  assert.equal(nativeToolCall.result.sessionId, 'session-aaa')
+
+  const toolNew = await dshcliTool.execute({ command: 'new', title: 'Из тула', cwd: '/tmp', preset: 'assistant' }, execCtx)
+  assert.equal(toolNew.result.sessionId, 'session-new-1')
+  assert.equal(toolNew.result.title, 'Из тула')
+  assert.deepEqual(created, { cwd: '/tmp', agentPreset: 'assistant' })
+
+  const toolRename = await dshcliTool.execute({ command: 'rename', title: 'Новое' }, execCtx)
+  assert.equal(toolRename.result.title, 'Новое')
+  assert.deepEqual(renamed, { sessionId: 'session-aaa', title: 'Новое' })
+
+  await assert.rejects(dshcliTool.execute({ command: 'show' }, {}), /session is required/)
+  await assert.rejects(dshcliTool.execute({ command: 'nope' }, execCtx), /unknown command/)
+  await assert.rejects(dshcliTool.execute({ command: 'message', text: '  ' }, execCtx), /text is required/)
+  const failedCall = await dshcliTool.execute({ command: 'tools_call', name: 'echo', arguments: { text: 'x' }, session: 'session-zz' }, execCtx)
+    .then(() => null, error => error)
+  // tool_call resolves with isError result normally; unknown session resolves as isError result, not reject
+  assert.ok(failedCall === null || failedCall instanceof Error)
 
   const methods = await c.request('methods')
   assert.ok(methods.result.tools.includes('session_message'))

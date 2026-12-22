@@ -7,7 +7,7 @@ import net from 'node:net'
 import readline from 'node:readline'
 import YAML from 'yaml'
 
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const I18N = JSON.parse(readFileSync(join(HERE, 'help.json'), 'utf8'))

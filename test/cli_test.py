@@ -189,6 +189,17 @@ try:
     has(err, 'ECHO_FAIL', 'tools call error stderr')
     rc, out, err = run(['tools', 'call', 'nope'])
     eq(rc, 1, 'tools call unknown exit')
+    rc, out, err = run(['tools', 'call', 'dshcli', '--session', 'aaa', '-o', 'json'], stdin='{"command":"ls"}')
+    eq(rc, 0, 'native dshcli tool call exit')
+    dshcli_call = json.loads(out)
+    eq(dshcli_call['isError'], False, 'native tool not error')
+    eq(dshcli_call['value']['command'], 'ls', 'native tool command echo')
+    eq(dshcli_call['value']['result']['items'][0]['sessionId'], 'session-aaa', 'native tool result')
+    rc, out, err = run(['tools', 'call', 'dshcli', '--session', 'aaa', '{"command":"show"}'])
+    eq(rc, 0, 'native tool show default session exit')
+    has(out, 'session-aaa', 'native tool show output')
+    rc, out, err = run(['tools', 'call', 'dshcli', '--session', 'aaa', '{"command":"nope"}'])
+    eq(rc, 1, 'native tool bad command exit')
 
     # prompt
     rc, out, err = run(['prompt'])
