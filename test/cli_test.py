@@ -284,7 +284,7 @@ try:
         eq(err, '', f'complete {words} stderr')
         return [line.split('\t')[0] for line in out.splitlines() if line]
 
-    eq(comp(['']), ['ls', 'session', 'tools', 'cat', 'prompt', 'watch', 'ping', 'rpc', 'completion', 'help'], 'complete top')
+    eq(comp(['']), ['ls', 'session', 'tools', 'cat', 'prompt', 'watch', 'ping', 'rpc', 'completion', 'mcp', 'help'], 'complete top')
     has(comp(['se']), 'session', 'complete top prefix')
     eq(comp(['session', '']), ['list', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'search'], 'complete session sub')
     has(comp(['tools', '']), 'show', 'complete tools sub')
@@ -308,6 +308,23 @@ try:
     has(out, '_describe -t dshcli', 'zsh script')
     rc, out, err = run(['completion', 'fish'])
     eq(rc, 1, 'completion unknown shell exit')
+
+    # stdio MCP bridge: raw JSON-RPC over stdin/stdout to the same socket
+    env = dict(os.environ, DSHCLI_SOCKET=SOCK)
+    bridge = subprocess.Popen([CLI, 'mcp'], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def bridge_send(frame):
+        bridge.stdin.write(json.dumps(frame) + '\n')
+        bridge.stdin.flush()
+        return json.loads(bridge.stdout.readline())
+    initr = bridge_send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}})
+    eq(initr['result']['serverInfo']['name'], 'dshcli', 'mcp bridge initialize')
+    tools = bridge_send({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}})
+    has(json.dumps(tools), 'session_message', 'mcp bridge tools/list')
+    called = bridge_send({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'session_list', 'arguments': {}}})
+    eq(called['result']['structuredContent']['items'][0]['sessionId'], 'session-aaa', 'mcp bridge tools/call')
+    bridge.stdin.close()
+    bridge.wait(timeout=5)
+    eq(bridge.returncode, 0, 'mcp bridge exits cleanly on stdin EOF')
 
     # watch: the fake host emits session.created (~0.6s) and session.title (~1.2s)
     env = dict(os.environ, DSHCLI_SOCKET=SOCK)

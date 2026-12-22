@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 /** Stable Loader identity; must equal the package name so bundle rows agree. */
 export const name = 'dshcli'
 
-export const VERSION = '0.2.2'
+export const VERSION = '0.3.0'
 
 /** Services the dispatcher touches; every one must be declared here. */
 export const inject = {
@@ -307,17 +307,13 @@ export function createDispatcher (ctx, options = {}) {
     return { messageId: null, turn: null, queued: false, location: null }
   }
 
-  const METHODS = {
-    async ping () {
-      return { name, version: VERSION, pid: process.pid, socket: options.socketPath ?? null }
-    },
-
-    async 'session.list' (params = {}) {
+  const ACTIONS = {
+    async session_list (params = {}) {
       const items = await summaryItems()
       return { items: items.map(enrich) }
     },
 
-    async 'session.show' (params) {
+    async session_show (params) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       const items = await summaryItems()
       const item = items.find(row => row.sessionId === sessionId)
@@ -325,7 +321,7 @@ export function createDispatcher (ctx, options = {}) {
       return { item: enrich(item) }
     },
 
-    async 'session.create' (params = {}) {
+    async session_create (params = {}) {
       const request = {}
       if (params.cwd !== undefined && params.cwd !== null && params.cwd !== '') request.cwd = String(params.cwd)
       const workspaceId = params.workspaceId ?? params.workspace
@@ -354,7 +350,7 @@ export function createDispatcher (ctx, options = {}) {
       return result
     },
 
-    async 'session.rename' (params = {}) {
+    async session_rename (params = {}) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       const title = typeof params.title === 'string' ? params.title.trim() : ''
       if (title === '') throw new RpcError('bad-request', 'title is required')
@@ -362,7 +358,7 @@ export function createDispatcher (ctx, options = {}) {
       return { sessionId, title: value?.title ?? title, seq: value?.seq ?? null }
     },
 
-    async 'session.message' (params = {}) {
+    async session_message (params = {}) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       if (params.mode !== undefined && params.mode !== null && params.mode !== 'queue' && params.mode !== 'steer') {
         throw new RpcError('bad-request', `mode must be "queue" or "steer", got ${JSON.stringify(params.mode)}`)
@@ -393,7 +389,7 @@ export function createDispatcher (ctx, options = {}) {
       }
     },
 
-    async 'session.note' (params = {}) {
+    async session_note (params = {}) {
       const { sessionId, agent } = await agentFor(params.sessionId ?? params.session)
       const text = typeof params.text === 'string' ? params.text : ''
       if (text.trim() === '') throw new RpcError('bad-request', 'note text is required')
@@ -446,20 +442,20 @@ export function createDispatcher (ctx, options = {}) {
       }
     },
 
-    async 'session.cancel' (params = {}) {
+    async session_cancel (params = {}) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       const value = await ctx.sessionController.cancel({ sessionId })
       return { sessionId, cancelled: value?.accepted === true, accepted: value?.accepted === true }
     },
 
-    async 'session.search' (params = {}) {
+    async session_search (params = {}) {
       const query = typeof params.query === 'string' ? params.query : ''
       if (query.trim() === '') throw new RpcError('bad-request', 'query is required')
       const value = await ctx.sessionController.search({ query }, new AbortController().signal)
       return { items: value?.items ?? [], hasMore: value?.hasMore === true }
     },
 
-    async 'prompt.get' (params = {}, context = {}) {
+    async prompt_get (params = {}, context = {}) {
       let agent
       let sessionId = null
       if (params.sessionId !== undefined || params.session !== undefined) {
@@ -502,7 +498,7 @@ export function createDispatcher (ctx, options = {}) {
       }
     },
 
-    async 'session.page' (params = {}, context = {}) {
+    async session_page (params = {}, context = {}) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       const request = { address: { kind: 'session', sessionId } }
       for (const key of ['throughSeq', 'beforeSeq', 'maxMessages']) {
@@ -513,7 +509,7 @@ export function createDispatcher (ctx, options = {}) {
       return await ctx.sessionController.page(request, signal)
     },
 
-    async 'session.attachment' (params = {}) {
+    async session_attachment (params = {}) {
       const sessionId = await resolveSessionId(params.sessionId ?? params.session)
       const ref = params.attachment
       if (ref === null || typeof ref !== 'object' || typeof ref.attachmentId !== 'string' || ref.attachmentId === '') {
@@ -534,7 +530,7 @@ export function createDispatcher (ctx, options = {}) {
       throw new RpcError('attachment-unavailable', `cannot read attachment ${ref.attachmentId}`)
     },
 
-    async 'tool.list' (params = {}) {
+    async tool_list (params = {}) {
       let agent
       if (params.sessionId !== undefined || params.session !== undefined) {
         agent = (await agentFor(params.sessionId ?? params.session)).agent
@@ -550,7 +546,7 @@ export function createDispatcher (ctx, options = {}) {
       return { tools }
     },
 
-    async 'tool.describe' (params = {}) {
+    async tool_describe (params = {}) {
       const toolName = typeof params.name === 'string' ? params.name : ''
       if (toolName === '') throw new RpcError('bad-request', 'name is required')
       let agent
@@ -573,7 +569,7 @@ export function createDispatcher (ctx, options = {}) {
       return result
     },
 
-    async 'tool.call' (params = {}, context = {}) {
+    async tool_call (params = {}, context = {}) {
       const toolName = typeof params.name === 'string' ? params.name : ''
       if (toolName === '') throw new RpcError('bad-request', 'name is required')
       const args = params.arguments === undefined || params.arguments === null ? {} : params.arguments
@@ -609,20 +605,260 @@ export function createDispatcher (ctx, options = {}) {
     },
   }
 
-  return async function handle (method, params, context = {}) {
-    if (typeof method !== 'string' || method === '') throw new RpcError('bad-request', 'method is required')
-    if (method === 'methods') {
-      const names = ['methods', 'subscribe', 'session.prompt', ...Object.keys(METHODS)]
-      return { methods: [...new Set(names)], events: EVENTS }
+
+  const TOOL_SPECS = {
+    session_list: {
+      description: 'List DSH sessions (id, state run/ok/cold, title, cwd, projections).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    session_show: {
+      description: 'Show one session row with all its parameters (title, cwd, projections).',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Full id, unique id prefix, or unique title substring.' } }, required: ['sessionId'] },
+    },
+    session_create: {
+      description: 'Create (or reuse a blank) session; optional title is applied with session_rename right away.',
+      inputSchema: { type: 'object', properties: {
+        title: { type: 'string' },
+        cwd: { type: 'string', description: 'Working directory; exclusive with workspaceId.' },
+        workspaceId: { type: 'string' },
+        workspace: { type: 'string', description: 'Alias of workspaceId.' },
+        agentPreset: { type: 'string' },
+        preset: { type: 'string', description: 'Alias of agentPreset.' },
+        sessionId: { type: 'string', description: 'Blank session to reuse.' },
+      } },
+    },
+    session_rename: {
+      description: 'Set the session title.',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, title: { type: 'string' } }, required: ['sessionId', 'title'] },
+    },
+    session_message: {
+      description: 'Send a user message (prompt) to a session: mode queue (default) or steer. Returns turn and messageId.',
+      inputSchema: { type: 'object', properties: {
+        sessionId: { type: 'string' }, text: { type: 'string' },
+        content: { type: 'array', items: { type: 'object' }, description: 'Explicit content parts (alternative to text).' },
+        mode: { type: 'string', enum: ['queue', 'steer'] },
+        clientTimeZone: { type: 'string' },
+      }, required: ['sessionId'] },
+    },
+    session_note: {
+      description: 'Send a note (source kind dshcli, form notice; not a user message). Wakes the session by default; wake=false queues it as next-step context only.',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, text: { type: 'string' }, wake: { type: 'boolean' } }, required: ['sessionId', 'text'] },
+    },
+    session_cancel: {
+      description: 'Cancel the active turn of a session (pending inbox stays).',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+    },
+    session_search: {
+      description: 'Search session message content.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    },
+    session_page: {
+      description: 'Read one cold-safe, message-aligned backwards history page of a session. Covers a live or a cold session.',
+      inputSchema: { type: 'object', properties: {
+        sessionId: { type: 'string' }, throughSeq: { type: 'number' }, beforeSeq: { type: 'number' }, maxMessages: { type: 'number' },
+      }, required: ['sessionId'] },
+    },
+    session_attachment: {
+      description: 'Read one image or file attachment referenced by a session history (base64 data).',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, attachment: { type: 'object' } }, required: ['sessionId', 'attachment'] },
+    },
+    prompt_get: {
+      description: 'Assemble the system prompt: global, or for a session agent. Returns prompt text, sections with source names, runtime contexts and tool names.',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } } },
+    },
+    tool_list: {
+      description: 'List agent tools: global registry, or the tools visible to a session agent.',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } } },
+    },
+    tool_describe: {
+      description: 'Full description and JSON Schema of one agent tool.',
+      inputSchema: { type: 'object', properties: { name: { type: 'string' }, sessionId: { type: 'string' } }, required: ['name'] },
+    },
+    tool_call: {
+      description: 'Invoke an agent tool directly, outside a model turn; optional sessionId binds it to that session agent.',
+      inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' }, sessionId: { type: 'string' } }, required: ['name'] },
+    },
+  }
+
+  const LEGACY_METHODS = {
+    'session.list': 'session_list', 'session.show': 'session_show', 'session.create': 'session_create',
+    'session.rename': 'session_rename', 'session.message': 'session_message', 'session.prompt': 'session_message',
+    'session.note': 'session_note', 'session.cancel': 'session_cancel', 'session.search': 'session_search',
+    'session.page': 'session_page', 'session.attachment': 'session_attachment', 'prompt.get': 'prompt_get',
+    'tool.list': 'tool_list', 'tool.describe': 'tool_describe', 'tool.call': 'tool_call',
+  }
+
+  const SESSION_URI = /^dshcli:\/\/session\/([^/]+)(?:\/(history|prompt))?$/
+
+  function parseSessionUri (uri) {
+    const match = SESSION_URI.exec(typeof uri === 'string' ? uri : '')
+    if (match === null) throw new RpcError('bad-request', `unknown resource uri: ${String(uri)}`)
+    return { ref: decodeURIComponent(match[1]), kind: match[2] ?? 'summary' }
+  }
+
+  async function collectHistory (sessionId) {
+    const chunks = []
+    let through
+    let before
+    for (;;) {
+      const params = { sessionId, maxMessages: 200 }
+      if (through !== undefined) params.throughSeq = through
+      if (before !== undefined) params.beforeSeq = before
+      const page = await ACTIONS.session_page(params)
+      const records = Array.isArray(page?.records) ? page.records : []
+      if (through === undefined && page?.cursor !== undefined && page?.cursor !== null) through = page.cursor
+      chunks.push(records)
+      const seqs = records
+        .filter(record => record?.type === 'event' && Number.isInteger(record?.event?.seq))
+        .map(record => record.event.seq)
+      if (page?.hasMore !== true || seqs.length === 0) break
+      before = Math.min(...seqs)
+      if (before <= 0) break
     }
-    const resolvedMethod = method === 'session.prompt' ? 'session.message' : method
-    const handler = METHODS[resolvedMethod]
-    if (handler === undefined) throw new RpcError('unknown-method', `unknown method: ${method}`)
-    return handler(params ?? {}, context)
+    const records = []
+    for (let index = chunks.length - 1; index >= 0; index--) records.push(...chunks[index])
+    return records
+  }
+
+  async function readResource (params) {
+    const { ref, kind } = parseSessionUri(params?.uri)
+    const sessionId = await resolveSessionId(ref)
+    const uri = params.uri
+    if (kind === 'prompt') {
+      const value = await ACTIONS.prompt_get({ sessionId })
+      return { contents: [{ uri, mimeType: 'text/plain', text: value.prompt ?? '' }] }
+    }
+    if (kind === 'history') {
+      const records = await collectHistory(sessionId)
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify({ sessionId, records }) }] }
+    }
+    const value = await ACTIONS.session_show({ sessionId })
+    return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(value.item ?? value) }] }
+  }
+
+  function statusValue () {
+    return {
+      name,
+      version: VERSION,
+      pid: process.pid,
+      socket: options.socketPath ?? null,
+      protocol: 'mcp',
+      tools: Object.keys(TOOL_SPECS),
+      events: EVENTS,
+    }
+  }
+
+  async function callTool (params, context) {
+    const toolName = typeof params?.name === 'string' ? params.name : ''
+    if (toolName === '') throw new RpcError('bad-request', 'name is required')
+    if (!Object.hasOwn(ACTIONS, toolName)) throw new RpcError('tool-not-found', `unknown tool: ${toolName}`)
+    const args = params.arguments === undefined || params.arguments === null ? {} : params.arguments
+    if (typeof args !== 'object' || Array.isArray(args)) throw new RpcError('bad-request', 'tool arguments must be an object')
+    try {
+      const value = await ACTIONS[toolName](args, context)
+      return {
+        content: [{ type: 'text', text: JSON.stringify(value ?? null) }],
+        structuredContent: value ?? null,
+        isError: false,
+      }
+    } catch (error) {
+      if (!(error instanceof RpcError)) throw error
+      return {
+        content: [{ type: 'text', text: `${error.code}: ${error.message}` }],
+        structuredContent: { code: error.code, message: error.message },
+        isError: true,
+      }
+    }
+  }
+
+  async function watchEvents (params, context) {
+    const wanted = Array.isArray(params?.events) && params.events.length > 0 ? params.events : ['*']
+    for (const event of wanted) {
+      if (event !== '*' && !EVENTS.includes(event)) {
+        throw new RpcError('bad-request', `unknown event ${JSON.stringify(event)}; known: ${EVENTS.join(', ')}`)
+      }
+    }
+    if (typeof context.subscribeEvents === 'function') context.subscribeEvents(wanted)
+    return { subscribed: wanted }
+  }
+
+  return async function handle (method, params = {}, context = {}) {
+    if (typeof method !== 'string' || method === '') throw new RpcError('bad-request', 'method is required')
+    const p = params === null || typeof params !== 'object' || Array.isArray(params) ? {} : params
+
+    if (typeof method === 'string' && method.startsWith('notifications/')) return {}
+    if (method === 'initialize') {
+      return {
+        protocolVersion: typeof p.protocolVersion === 'string' && p.protocolVersion !== '' ? p.protocolVersion : '2025-06-18',
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { subscribe: true, listChanged: false },
+          prompts: { listChanged: false },
+        },
+        serverInfo: { name, version: VERSION },
+      }
+    }
+    if (method === 'ping') return {}
+    if (method === 'tools/list') {
+      return {
+        tools: Object.entries(TOOL_SPECS).map(([toolName, spec]) => ({
+          name: toolName,
+          description: spec.description,
+          inputSchema: spec.inputSchema,
+        })),
+      }
+    }
+    if (method === 'tools/call') return await callTool(p, context)
+    if (method === 'resources/list') {
+      const items = await summaryItems()
+      return {
+        resources: items.map(item => ({
+          uri: `dshcli://session/${item.sessionId}`,
+          name: titleOf(item) || item.sessionId,
+          description: `state=${stateOf(item)}${item.cwd ? ` cwd=${item.cwd}` : ''}`,
+          mimeType: 'application/json',
+        })),
+      }
+    }
+    if (method === 'resources/templates/list') {
+      return {
+        resourceTemplates: [
+          { uriTemplate: 'dshcli://session/{sessionId}', name: 'Session summary', mimeType: 'application/json' },
+          { uriTemplate: 'dshcli://session/{sessionId}/history', name: 'Session history (raw events)', mimeType: 'application/json' },
+          { uriTemplate: 'dshcli://session/{sessionId}/prompt', name: 'Session system prompt', mimeType: 'text/plain' },
+        ],
+      }
+    }
+    if (method === 'resources/read') return await readResource(p)
+    if (method === 'resources/subscribe') {
+      const { ref } = parseSessionUri(p.uri)
+      const sessionId = await resolveSessionId(ref)
+      if (typeof context.subscribeResource === 'function') context.subscribeResource(p.uri, sessionId)
+      return {}
+    }
+    if (method === 'resources/unsubscribe') {
+      if (typeof context.unsubscribeResource === 'function') context.unsubscribeResource(p.uri)
+      return {}
+    }
+    if (method === 'prompts/list') return { prompts: [] }
+    if (method === 'dshcli/status') return statusValue()
+    if (method === 'dshcli/watch') return await watchEvents(p, context)
+    if (method === 'methods') {
+      return {
+        methods: ['methods', 'initialize', 'ping', 'tools/list', 'tools/call', 'resources/list',
+          'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe',
+          'prompts/list', 'dshcli/status', 'dshcli/watch', ...Object.keys(TOOL_SPECS)],
+        tools: Object.keys(TOOL_SPECS),
+        events: EVENTS,
+      }
+    }
+    if (Object.hasOwn(LEGACY_METHODS, method)) return await ACTIONS[LEGACY_METHODS[method]](p, context)
+    if (Object.hasOwn(ACTIONS, method)) return await ACTIONS[method](p, context)
+    throw new RpcError('unknown-method', `unknown method: ${method}`)
   }
 }
 
-/** One live socket connection: line framing, requests, and event subscriptions. */
+/** One live socket connection: newline-delimited JSON-RPC 2.0 (MCP) framing. */
 export function createSocketServer (ctx, options = {}) {
   const socketPath = options.socketPath
   const hooks = new Map()
@@ -647,10 +883,18 @@ export function createSocketServer (ctx, options = {}) {
     } catch (error) {
       log('warn', `cordis emit for ${event} threw: ${String(error?.message ?? error)}`)
     }
+    const sessionId = typeof data?.sessionId === 'string' ? data.sessionId : null
     for (const conn of connections) {
-      if (conn.interests.size === 0) continue
-      if (!conn.interests.has('*') && !conn.interests.has(event)) continue
-      conn.send({ event, data })
+      if (conn.interests.size > 0 && (conn.interests.has('*') || conn.interests.has(event))) {
+        conn.send({ jsonrpc: '2.0', method: 'notifications/dshcli/event', params: { event, data } })
+      }
+      if (sessionId !== null && conn.resources.size > 0) {
+        for (const [uri, subscribedSession] of conn.resources) {
+          if (subscribedSession === sessionId) {
+            conn.send({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri } })
+          }
+        }
+      }
     }
   }
 
@@ -660,10 +904,12 @@ export function createSocketServer (ctx, options = {}) {
     socket.setEncoding('utf8')
     let buffer = ''
     const interests = new Set()
+    const resources = new Map()
     const pending = new Set()
     let closed = false
     const conn = {
       interests,
+      resources,
       send (frame) {
         if (closed) return
         try {
@@ -674,6 +920,22 @@ export function createSocketServer (ctx, options = {}) {
     connections.add(conn)
     sockets.add(socket)
 
+    function errorFrame (error) {
+      let code = -32603
+      let message = String(error?.message ?? error)
+      let data
+      if (error instanceof RpcError) {
+        if (error.code === 'unknown-method') code = -32601
+        else if (error.code === 'bad-request') code = -32602
+        else code = -32000
+        data = { code: error.code, message: error.message }
+      } else if (typeof error?.code === 'string' && error.code !== '') {
+        code = -32000
+        data = { code: error.code, message }
+      }
+      return { code, message, ...(data === undefined ? {} : { data }) }
+    }
+
     async function handleLine (line) {
       const trimmed = line.trim()
       if (trimmed === '') return
@@ -681,43 +943,43 @@ export function createSocketServer (ctx, options = {}) {
       try {
         request = JSON.parse(trimmed)
       } catch {
-        conn.send({ ok: false, error: { code: 'bad-request', message: 'request line is not JSON' } })
+        conn.send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
         return
       }
-      const id = request?.id
-      const respond = (frame) => conn.send(id === undefined ? frame : { id, ...frame })
+      if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+        conn.send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } })
+        return
+      }
+      const hasId = Object.hasOwn(request, 'id')
+      const id = request.id
+      const send = (frame) => {
+        if (!hasId) return
+        conn.send({ jsonrpc: '2.0', id: id === undefined ? null : id, ...frame })
+      }
+      const method = request.method
+      if (typeof method !== 'string' || method === '') {
+        send({ error: { code: -32600, message: 'Invalid Request: method must be a string' } })
+        return
+      }
       try {
-        if (request?.method === 'subscribe') {
-          const wanted = Array.isArray(request?.params?.events) && request.params.events.length > 0
-            ? request.params.events
-            : ['*']
-          for (const event of wanted) {
-            if (event !== '*' && !EVENTS.includes(event)) {
-              throw new RpcError('bad-request', `unknown event ${JSON.stringify(event)}; known: ${EVENTS.join(', ')}`)
-            }
-          }
-          for (const event of wanted) interests.add(event)
-          respond({ ok: true, result: { subscribed: wanted } })
-          return
-        }
         const controller = new AbortController()
         pending.add(controller)
         let result
         try {
-          result = await dispatch(request?.method, request?.params ?? {}, {
+          const params = request.params === undefined || request.params === null ? {} : request.params
+          result = await dispatch(method, params, {
             signal: controller.signal,
-            subscribe (events) { for (const event of events) interests.add(event) },
+            subscribeEvents (events) { for (const event of events) interests.add(event) },
+            subscribeResource (uri, sessionId) { resources.set(uri, sessionId) },
+            unsubscribeResource (uri) { resources.delete(uri) },
           })
         } finally {
           pending.delete(controller)
         }
-        respond({ ok: true, result: result === undefined ? null : result })
+        send({ result: result === undefined ? null : result })
       } catch (error) {
-        const code = error instanceof RpcError
-          ? error.code
-          : (typeof error?.code === 'string' && error.code !== '' ? error.code : 'internal')
-        const message = String(error?.message ?? error)
-        respond({ ok: false, error: { code, message } })
+        if (hasId) send({ error: errorFrame(error) })
+        else log('warn', `notification ${method} failed: ${String(error?.message ?? error)}`)
       }
     }
 
@@ -749,9 +1011,7 @@ export function createSocketServer (ctx, options = {}) {
     server,
     socketPath,
     hooks,
-    /** Fire one hook event to in-process hooks, cordis listeners and socket subscribers. */
     fire: callHooks,
-    /** In-process hook registration: returns a disposer. */
     on (event, listener) {
       if (typeof listener !== 'function') throw new TypeError('hook listener must be a function')
       const set = hooks.get(event) ?? new Set()

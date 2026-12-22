@@ -180,10 +180,20 @@ function connect () {
           done(frame)
         } else pendingFrames.push(frame)
       })
+      // Legacy-shaped view over the JSON-RPC 2.0 (MCP) wire.
       const request = (method, params = {}) => new Promise((done) => {
         const id = String(nextId++)
-        outstanding.set(id, { resolve: done })
-        socket.write(JSON.stringify({ id, method, params }) + '\n')
+        outstanding.set(id, {
+          resolve: (frame) => {
+            if (frame.error) {
+              const data = frame.error.data && typeof frame.error.data === 'object' ? frame.error.data : {}
+              done({ id, ok: false, error: { code: data.code ?? String(frame.error.code), message: data.message ?? frame.error.message } })
+            } else {
+              done({ id, ok: true, result: frame.result })
+            }
+          },
+        })
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
       })
       resolve({ socket, request, frames: pendingFrames, close: () => socket.end() })
     })
@@ -196,7 +206,10 @@ let failed = false
 try {
   const ping = await c.request('ping')
   assert.equal(ping.ok, true)
-  assert.equal(ping.result.socket, socketPath)
+  assert.deepEqual(ping.result, {})
+  const status0 = await c.request('dshcli/status')
+  assert.equal(status0.ok, true)
+  assert.equal(status0.result.socket, socketPath)
 
   const list = await c.request('session.list')
   assert.equal(list.ok, true)
@@ -391,12 +404,14 @@ try {
   const search = await c.request('session.search', { query: 'hit' })
   assert.equal(search.result.items[0].snippet, 'hit hit')
 
-  // Hooks: subscribe on a second connection, then trigger a host event.
+  // Hooks: watch on a second connection, then trigger a host event.
   const watcher = await connect()
-  const sub = await watcher.request('subscribe', { events: ['session.created', 'session.title'] })
+  const sub = await watcher.request('dshcli/watch', { events: ['session.created', 'session.title'] })
   assert.equal(sub.ok, true)
-  const badSub = await watcher.request('subscribe', { events: ['nope'] })
+  assert.deepEqual(sub.result.subscribed, ['session.created', 'session.title'])
+  const badSub = await watcher.request('dshcli/watch', { events: ['nope'] })
   assert.equal(badSub.ok, false)
+  assert.equal(badSub.error.code, 'bad-request')
   for (const cb of listeners.get('session/created') ?? []) {
     cb({ id: 'session-ccc', header: { cwd: '/x', createdAt: 42, parentSession: undefined } })
   }
@@ -405,10 +420,12 @@ try {
   }
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.equal(watcher.frames.length, 2)
-  assert.equal(watcher.frames[0].event, 'session.created')
-  assert.equal(watcher.frames[0].data.sessionId, 'session-ccc')
-  assert.equal(watcher.frames[1].event, 'session.title')
-  assert.equal(watcher.frames[1].data.title, 'Renamed')
+  assert.equal(watcher.frames[0].jsonrpc, '2.0')
+  assert.equal(watcher.frames[0].method, 'notifications/dshcli/event')
+  assert.equal(watcher.frames[0].params.event, 'session.created')
+  assert.equal(watcher.frames[0].params.data.sessionId, 'session-ccc')
+  assert.equal(watcher.frames[1].params.event, 'session.title')
+  assert.equal(watcher.frames[1].params.data.title, 'Renamed')
   watcher.close()
 
   // In-process hook registration through the service.
@@ -448,14 +465,94 @@ try {
   assert.equal(existsSync(secondPath), false, 'socket file removed on close')
 
   const methods = await c.request('methods')
-  assert.ok(methods.result.methods.includes('tool.call'))
-  assert.ok(methods.result.methods.includes('session.message'))
-  assert.ok(methods.result.methods.includes('session.note'))
-  assert.ok(methods.result.methods.includes('prompt.get'))
-  assert.ok(methods.result.methods.includes('subscribe'))
-  assert.ok(methods.result.methods.includes('methods'))
-  assert.ok(methods.result.methods.includes('session.prompt'))
+  assert.ok(methods.result.tools.includes('session_message'))
+  assert.ok(methods.result.tools.includes('tool_call'))
+  assert.ok(methods.result.methods.includes('tools/call'))
+  assert.ok(methods.result.methods.includes('dshcli/watch'))
   assert.ok(methods.result.events.includes('session.created'))
+
+  // ---- MCP surface (JSON-RPC 2.0) ----
+  const init = await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  assert.equal(init.ok, true)
+  assert.equal(init.result.protocolVersion, '2025-06-18')
+  assert.equal(init.result.serverInfo.name, 'dshcli')
+  assert.equal(init.result.capabilities.tools.listChanged, false)
+  assert.equal(init.result.capabilities.resources.subscribe, true)
+
+  const pingRpc = await c.request('ping')
+  assert.equal(pingRpc.ok, true)
+  assert.deepEqual(pingRpc.result, {})
+
+  const status = await c.request('dshcli/status')
+  assert.equal(status.ok, true)
+  assert.equal(status.result.version, (await import('../index.mjs')).VERSION)
+  assert.equal(status.result.protocol, 'mcp')
+
+  const toolList = await c.request('tools/list')
+  assert.equal(toolList.ok, true)
+  const toolNames = toolList.result.tools.map(t => t.name)
+  assert.ok(toolNames.includes('session_message') && toolNames.includes('tool_call'))
+  const messageTool = toolList.result.tools.find(t => t.name === 'session_message')
+  assert.equal(messageTool.inputSchema.type, 'object')
+  assert.ok(messageTool.inputSchema.properties.sessionId)
+
+  const toolCall = await c.request('tools/call', { name: 'session_list', arguments: {} })
+  assert.equal(toolCall.ok, true)
+  assert.equal(toolCall.result.isError, false)
+  assert.equal(toolCall.result.structuredContent.items.length, 2)
+  assert.ok(toolCall.result.content[0].text.includes('session-aaa'))
+
+  const toolCallFail = await c.request('tools/call', { name: 'session_show', arguments: { sessionId: 'session-zz' } })
+  assert.equal(toolCallFail.ok, true, 'tool execution errors are results, not protocol errors')
+  assert.equal(toolCallFail.result.isError, true)
+  assert.equal(toolCallFail.result.structuredContent.code, 'session-not-found')
+  assert.ok(toolCallFail.result.content[0].text.includes('session-not-found'))
+
+  const unknownTool = await c.request('tools/call', { name: 'nope', arguments: {} })
+  assert.equal(unknownTool.ok, false)
+  assert.equal(unknownTool.error.code, 'tool-not-found')
+
+  const unknownMethod = await c.request('nope/nope')
+  assert.equal(unknownMethod.ok, false)
+  assert.equal(unknownMethod.error.code, 'unknown-method')
+
+  const resources = await c.request('resources/list')
+  assert.equal(resources.ok, true)
+  assert.equal(resources.result.resources[0].uri, 'dshcli://session/session-aaa')
+  const templates = await c.request('resources/templates/list')
+  assert.equal(templates.ok, true)
+  assert.ok(templates.result.resourceTemplates.some(t => t.uriTemplate === 'dshcli://session/{sessionId}/history'))
+
+  const resRead = await c.request('resources/read', { uri: 'dshcli://session/aaa' })
+  assert.equal(resRead.ok, true)
+  assert.equal(JSON.parse(resRead.result.contents[0].text).sessionId, 'session-aaa')
+  const histRead = await c.request('resources/read', { uri: 'dshcli://session/aaa/history' })
+  assert.equal(histRead.ok, true)
+  assert.equal(JSON.parse(histRead.result.contents[0].text).sessionId, 'session-aaa')
+  const promptRead = await c.request('resources/read', { uri: 'dshcli://session/aaa/prompt' })
+  assert.equal(promptRead.ok, true)
+  assert.ok(promptRead.result.contents[0].text.includes('identity prompt'))
+  const badUri = await c.request('resources/read', { uri: 'http://nope' })
+  assert.equal(badUri.ok, false)
+  assert.equal(badUri.error.code, 'bad-request')
+
+  // resources/subscribe: a title change on the session yields notifications/resources/updated
+  const resSubWatcher = await connect()
+  const resSub = await resSubWatcher.request('resources/subscribe', { uri: 'dshcli://session/aaa' })
+  assert.equal(resSub.ok, true)
+  for (const cb of listeners.get('session/event') ?? []) {
+    cb({ id: 'session-aaa' }, { type: 'session/title', data: { title: 'Renamed2' }, time: 2 })
+  }
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const updated = resSubWatcher.frames.find(f => f.method === 'notifications/resources/updated')
+  assert.ok(updated, 'resources/updated notification delivered')
+  assert.equal(updated.params.uri, 'dshcli://session/aaa')
+  resSubWatcher.close()
+
+  const promptsList = await c.request('prompts/list')
+  assert.equal(promptsList.ok, true)
+  assert.deepEqual(promptsList.result.prompts, [])
+
 } catch (error) {
   failed = true
   console.error(error)

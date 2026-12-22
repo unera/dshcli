@@ -193,43 +193,48 @@ dshcli completion zsh | sudo tee /usr/local/share/zsh/site-functions/_dshcli
 `session-`), имена инструментов для `tools show|call` (с учётом `--session`), события для
 `watch`. Если хост недоступен — тихо без ошибок.
 
-## Протокол сокета
+## Протокол сокета: JSON-RPC 2.0 / MCP
 
-По одному JSON-запросу на строку; ответ — одна строка. Клиент может держать соединение
-и слать несколько запросов подряд.
+Сокет говорит на **MCP (Model Context Protocol)** поверх newline-delimited JSON-RPC 2.0:
+запрос — одна строка `{"jsonrpc":"2.0","id":..,"method":..,"params":..}`, ответ — одна строка
+с `result` или `error`; нотификации — строки без `id`. Одно соединение может держать
+несколько запросов подряд. CLI — тонкая надстройка над этим протоколом.
 
+Стандартные методы MCP:
+- `initialize` → `{protocolVersion, capabilities: {tools, resources: {subscribe: true}, prompts}, serverInfo: {name: "dshcli", version}}`; затем нотификация `notifications/initialized`;
+- `ping` → `{}`;
+- `tools/list` → `{tools: [{name, description, inputSchema}]}` — инструменты `session_list`, `session_show`, `session_create`, `session_rename`, `session_message`, `session_note`, `session_cancel`, `session_search`, `session_page`, `session_attachment`, `prompt_get`, `tool_list`, `tool_describe`, `tool_call`;
+- `tools/call` `{name, arguments}` → `{content: [{type: "text", text: JSON}], structuredContent: <результат>, isError}` — ошибки исполнения инструмента приходят как `isError: true` (в `structuredContent: {code, message}`);
+- `resources/list` — по ресурсу на сессию: `dshcli://session/<sessionId>`;
+- `resources/templates/list` — шаблоны `dshcli://session/{sessionId}`, `.../{sessionId}/history` (сырые события), `.../{sessionId}/prompt` (текст промпта);
+- `resources/read` `{uri}` → `{contents: [{uri, mimeType, text}]}`; `resources/subscribe`/`unsubscribe` `{uri}` → нотификации `notifications/resources/updated {uri}` при событиях сессии;
+- `prompts/list` → `{prompts: []}`.
+
+Vendor-методы (наши расширения, вне MCP):
+- `dshcli/status` → `{name, version, pid, socket, protocol: "mcp", tools, events}`;
+- `dshcli/watch` `{events?: [...]}` → `{subscribed}`; дальше по соединению идут нотификации
+  `notifications/dshcli/event {event, data}` — это хук-события (`session.created`, `session.title`,
+  `session.message`, `tool.result`, ...).
+
+Старые имена методов (`session.list`, `session.message`, `session.prompt`, `prompt.get`,
+`tool.call`, ...) сохранены как алиасы (тот же JSON-RPC, результат — сырой объект инструмента).
+
+Ошибки JSON-RPC: `-32601` unknown method, `-32602` invalid params (наш `bad-request`),
+`-32603` internal, `-32000` доменная ошибка с `data: {code, message}` (`session-not-found`,
+`ambiguous-session`, `tool-not-found`, `resolve-failed`, `attachment-unavailable`, а также
+`RemoteError` DSH: `session/not-found`, `gateway/bad-request`, `workspace/not-found`, ...).
+CLI печатает `dshcli: <code>: <message>`.
+
+### MCP для внешних клиентов: `dshcli mcp`
+
+```sh
+dshcli mcp            # stdio MCP-сервер, проксирующий строки JSON-RPC в сокет
 ```
--> {"id":"1","method":"session.list","params":{}}
-<- {"id":"1","ok":true,"result":{"items":[...]}}
-<- {"id":"1","ok":false,"error":{"code":"session-not-found","message":"no such session: x"}}
-```
 
-Методы (`dshcli rpc methods` печатает полный список, включая `methods`, `subscribe` и алиас `session.prompt`):
-
-| Метод | Параметры | Результат |
-| --- | --- | --- |
-| `ping` | — | `{name, version, pid, socket}` |
-| `methods` | — | `{methods, events}` |
-| `subscribe` | `{events?: [...]}` | `{subscribed}`; дальше по этому соединению идут кадры `{event, data}` |
-| `session.list` | `{}` | `{items}` — строки `session.list` DSH плюс `title` и `state` |
-| `session.show` | `{sessionId}` | `{item}` |
-| `session.create` | `{title?, cwd?, workspaceId?, agentPreset?}` | `{sessionId, agentPreset?, title?}` |
-| `session.rename` | `{sessionId, title}` | `{sessionId, title, seq}` |
-| `session.message` (алиас `session.prompt`) | `{sessionId, text \| content?, mode?, clientTimeZone?}` | `{sessionId, mode, accepted, messageId, turn, queued}` |
-| `session.note` | `{sessionId, text, wake?}` | `wake: {sessionId, messageId, wake, accepted, turn, queued, persisted, status}`; без wake `{..., pending, delivered, status}` |
-| `prompt.get` | `{sessionId?}` | `{sessionId, prompt, sections, contexts, tools}` |
-| `session.cancel` | `{sessionId}` | `{sessionId, cancelled, accepted}` |
-| `session.search` | `{query}` | `{items, hasMore}` |
-| `session.page` | `{sessionId, throughSeq?, beforeSeq?, maxMessages?}` | страница истории DSH (`{cursor?, records, hasMore}`) |
-| `session.attachment` | `{sessionId, attachment: ref}` | `{sessionId, attachment, data}` — base64 (`null`, если хост не отдал) |
-| `tool.list` | `{sessionId?}` | `{tools: [{name, description, parameters}]}` |
-| `tool.describe` | `{name, sessionId?}` | `{name, description, parameters, timeoutMs?, outputSchema?}` |
-| `tool.call` | `{name, arguments?, sessionId?}` | `{callId, name, sessionId, isError, content, error?, value?, meta?}` |
-
-Ошибки: `{code, message}`. Свои коды: `bad-request`, `unknown-method`, `session-not-found`,
-`ambiguous-session`, `tool-not-found`, `resolve-failed`, `attachment-unavailable`, `internal`.
-Ошибки самого DSH (`RemoteError` с полем `code`, например `session/not-found`, `gateway/bad-request`,
-`workspace/not-found`, `session/agent-busy`) пробрасываются со своими кодами.
+Мост ничего не переводит: stdin → сокет, сокет → stdout. Любой MCP-клиент (DSH как MCP-клиент,
+Claude Desktop и т.п.) может запустить `dshcli mcp` и получить те же инструменты/ресурсы.
+Пример конфигурации MCP-сервера: команда `dshcli`, аргументы `["mcp"]` (сокет — из
+`DSHCLI_SOCKET` или `~/.dshcli.sock`).
 
 ## Хуки для плагинов DSH
 
@@ -264,7 +269,7 @@ ctx.inject(['dshcli'], (ctx) => {
 
 ```sh
 node test/test.mjs                 # протокол плагина на фейковом ctx (~80 проверок)
-python3 test/cli_test.py           # CLI end-to-end против фейкового хоста (~174 проверки; сам тест на Python)
+python3 test/cli_test.py           # CLI end-to-end против фейкового хоста (~178 проверок, включая mcp-мост; сам тест на Python)
 node test/serve-fake.mjs /tmp/x.sock   # фейковый хост для ручных проверок CLI
 ```
 
