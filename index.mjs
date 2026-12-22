@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 /** Stable Loader identity; must equal the package name so bundle rows agree. */
 export const name = 'dshcli'
 
-export const VERSION = '0.2.1'
+export const VERSION = '0.2.2'
 
 /** Services the dispatcher touches; every one must be declared here. */
 export const inject = {

@@ -1,6 +1,6 @@
 {
   "name": "@dr-co/dshcli",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Unix-socket gateway into a running DSH host: sessions, agent tools, and lifecycle hooks, plus the dshcli command-line client (Node).",
   "type": "module",
   "main": "./index.mjs",
@@ -30,7 +30,7 @@
     }
   },
   "bin": {
-    "dshcli": "./cli/dshcli"
+    "dshcli": "cli/dshcli"
   },
   "dependencies": {
     "yaml": "^2.9.1"
