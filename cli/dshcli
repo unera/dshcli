@@ -1,0 +1,1302 @@
+#!/usr/bin/env node
+/** dshcli — command-line client for the @dr-co/dshcli host plugin (unix socket). */
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import net from 'node:net'
+import YAML from 'yaml'
+
+const VERSION = '0.2.1'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const I18N = JSON.parse(readFileSync(join(HERE, 'help.json'), 'utf8'))
+
+const IMAGE_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
+const TOP_COMMANDS = ['ls', 'session', 'tools', 'cat', 'prompt', 'watch', 'ping', 'rpc', 'completion', 'help']
+const SESSION_SUBCOMMANDS = ['list', 'show', 'new', 'rename', 'message', 'steer', 'note', 'cancel', 'search']
+const TOOLS_SUBCOMMANDS = ['list', 'show', 'call']
+const EVENTS_FALLBACK = ['session.created', 'session.disposed', 'agent.created', 'agent.disposed',
+  'agent.status', 'session.title', 'session.message', 'tool.result']
+const GLOBAL_OPTIONS = ['-o', '--output', '-i', '--input', '--socket', '--timeout', '-h', '--help', '-V', '--version']
+const TAKES_VALUE = new Set(['-o', '--output', '-i', '--input', '--socket', '--timeout', '--cwd', '-c', '--preset',
+  '--workspace', '--mode', '--session', '-s', '--attachments', '--max'])
+const VALUE_OPTIONS = {
+  '-o': ['text', 'json', 'yaml'], '--output': ['text', 'json', 'yaml'],
+  '-i': ['json', 'yaml'], '--input': ['json', 'yaml'],
+  '--mode': ['queue', 'steer'],
+}
+const COMMAND_DESC = {
+  ls: 'list sessions', session: 'session commands', tools: 'agent tools',
+  cat: 'full session history', prompt: 'system prompt', watch: 'hook events',
+  ping: 'host plugin info', rpc: 'raw socket call', completion: 'shell completion',
+  help: 'help',
+}
+
+const BASH_COMPLETION = `# bash completion for dshcli
+_dshcli_completions() {
+    local IFS=$'\\n'
+    COMPREPLY=($(dshcli __complete -- "\${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null))
+}
+complete -o default -F _dshcli_completions dshcli
+`
+
+const ZSH_COMPLETION = `#compdef dshcli
+_dshcli() {
+  local -a lines completions
+  local line value desc
+  lines=("\${(@f)$(dshcli __complete --with-desc -- "\${(@)words[2,CURRENT]}" 2>/dev/null)}")
+  for line in "\${lines[@]}"; do
+    [[ -z "$line" ]] && continue
+    value="\${line%%$'\\t'*}"
+    desc="\${line#*$'\\t'}"
+    value="\${value//:/\\\\:}"
+    if [[ "$desc" == "$line" ]]; then
+      completions+=("$value")
+    else
+      desc="\${desc//:/ }"
+      desc="\${desc//$'\\t'/ }"
+      completions+=("\${value}:\${desc}")
+    fi
+  done
+  if (( \${#completions} )); then
+    _describe -t dshcli 'dshcli' completions
+  else
+    _files
+  fi
+}
+if (( $+functions[compdef] )); then
+  compdef _dshcli dshcli
+fi
+`
+
+function detectLanguage () {
+  const raw = process.env.DSHCLI_LANG || process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en'
+  const code = raw.split('.')[0].split('@')[0].replaceAll('_', '-').toLowerCase()
+  return code.startsWith('ru') ? 'ru' : 'en'
+}
+
+const LANGUAGE = detectLanguage()
+const USAGE = I18N[LANGUAGE].usage
+const HELP = I18N[LANGUAGE].help
+
+class CliError extends Error {}
+
+function die (message) {
+  throw new CliError(message)
+}
+
+function localizeError (message) {
+  if (LANGUAGE !== 'ru') return message
+  for (const [pattern, replacement] of I18N.ruErrors) {
+    const re = new RegExp(pattern)
+    if (re.test(message)) return message.replace(re, replacement)
+  }
+  return message
+}
+
+function pyJson (value) {
+  if (value === null || value === undefined) return 'null'
+  if (typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + value.map(pyJson).join(', ') + ']'
+  return '{' + Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}: ${pyJson(item)}`).join(', ') + '}'
+}
+
+function emit (data, fmt, text) {
+  if (fmt === 'json') {
+    console.log(JSON.stringify(data, null, 2))
+    return
+  }
+  if (fmt === 'yaml') {
+    process.stdout.write(YAML.stringify(data, { lineWidth: 0 }))
+    return
+  }
+  if (text === undefined || text === null) console.log(pyJson(data))
+  else console.log(text)
+}
+
+function parseStructured (raw, fmt) {
+  if (fmt === 'json') {
+    try {
+      return JSON.parse(raw)
+    } catch (error) {
+      die(`cannot parse input as json: ${error.message}`)
+    }
+  }
+  if (fmt === 'yaml') {
+    try {
+      return YAML.parse(raw)
+    } catch (error) {
+      die(`cannot parse input as yaml: ${error.message}`)
+    }
+  }
+  die(`unknown input format: ${fmt}`)
+}
+
+async function readStdinRaw () {
+  if (process.stdin.isTTY) return ''
+  const chunks = []
+  for await (const chunk of process.stdin) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function readStdinText (raw) {
+  return raw.replace(/\n+$/, '')
+}
+
+function typeName (value) {
+  if (value === null) return 'NoneType'
+  if (Array.isArray(value)) return 'list'
+  if (typeof value === 'object') return 'dict'
+  return typeof value
+}
+
+async function readMapping (fmt, what = 'input') {
+  const value = parseStructured(await readStdinRaw(), fmt)
+  if (value === null || value === undefined) return {}
+  if (typeof value !== 'object' || Array.isArray(value)) die(`${what} must be a mapping, got ${typeName(value)}`)
+  return value
+}
+
+const DEFAULT_SOCKET = () => process.env.DSHCLI_SOCKET || join(process.env.HOME || '', '.dshcli.sock')
+
+class Client {
+  constructor (socket, timeoutSec, path) {
+    this.socket = socket
+    this.path = path
+    this.timeout = timeoutSec
+    this.buffer = ''
+    this.frames = []
+    this.waiters = []
+    this.failure = null
+    this.nextId = 0
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk) => {
+      this.buffer += chunk
+      let at
+      while ((at = this.buffer.indexOf('\n')) !== -1) {
+        const line = this.buffer.slice(0, at)
+        this.buffer = this.buffer.slice(at + 1)
+        let frame
+        try {
+          frame = JSON.parse(line)
+        } catch {
+          this.fail(new CliError(`host sent a non-JSON frame: '${line.slice(0, 120)}'`))
+          return
+        }
+        const waiter = this.waiters.shift()
+        if (waiter) waiter.resolve(frame)
+        else this.frames.push(frame)
+      }
+    })
+    socket.on('error', (error) => {
+      this.fail(new CliError(`cannot send request: ${error.message}`))
+    })
+    socket.on('close', () => {
+      this.fail(new CliError('host closed the socket'))
+    })
+    socket.on('timeout', () => {
+      try { socket.destroy() } catch {}
+      this.fail(new CliError(`timed out after ${this.timeout}s waiting for the host`))
+    })
+    if (timeoutSec > 0) socket.setTimeout(Math.round(timeoutSec * 1000))
+  }
+
+  fail (error) {
+    if (this.failure !== null) return
+    this.failure = error
+    for (const waiter of this.waiters.splice(0)) waiter.reject(error)
+  }
+
+  nextFrame () {
+    if (this.frames.length > 0) return Promise.resolve(this.frames.shift())
+    if (this.failure !== null) return Promise.reject(this.failure)
+    return new Promise((resolve, reject) => { this.waiters.push({ resolve, reject }) })
+  }
+
+  async request (method, params = {}) {
+    if (this.failure !== null) throw this.failure
+    this.nextId += 1
+    const frame = { id: String(this.nextId), method, params: params ?? {} }
+    try {
+      this.socket.write(JSON.stringify(frame) + '\n')
+    } catch (error) {
+      die(`cannot send request: ${error.message}`)
+    }
+    for (;;) {
+      const response = await this.nextFrame()
+      if (typeof response !== 'object' || response === null) continue
+      if (!('ok' in response) && ('event' in response || !('id' in response))) continue
+      if (!response.ok) {
+        const error = response.error || {}
+        die(`${error.code || 'error'}: ${error.message || ''}`)
+      }
+      return response.result
+    }
+  }
+
+  close () {
+    try { this.socket.destroy() } catch {}
+  }
+
+  static async connect (opts) {
+    const path = opts.socket
+    const timeout = opts.timeout
+    return await new Promise((resolve, reject) => {
+      const socket = net.createConnection(path)
+      let settled = false
+      const timer = timeout > 0
+        ? setTimeout(() => {
+            if (settled) return
+            settled = true
+            try { socket.destroy() } catch {}
+            reject(new CliError(`cannot connect to ${path}: timed out`))
+          }, Math.max(1000, Math.round(timeout * 1000)))
+        : null
+      socket.once('connect', () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(new Client(socket, timeout, path))
+      })
+      socket.once('error', (error) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        reject(new CliError(`cannot connect to ${path}: ${error.message}`))
+      })
+    })
+  }
+}
+
+function flagValue (argv, i, name) {
+  const arg = argv[i]
+  if (arg.includes('=')) return [arg.slice(arg.indexOf('=') + 1), i + 1]
+  if (i + 1 >= argv.length) die(`${name} needs a value`)
+  return [argv[i + 1], i + 2]
+}
+
+function parseGlobal (argv) {
+  const opts = {
+    output: 'text',
+    input: null,
+    socket: DEFAULT_SOCKET(),
+    timeout: 120,
+    help: false,
+  }
+  const rest = []
+  let i = 0
+  while (i < argv.length) {
+    const arg = argv[i]
+    if (arg === '--') {
+      rest.push('--')
+      rest.push(...argv.slice(i + 1))
+      break
+    }
+    if (arg === '-o' || arg === '--output' || arg.startsWith('--output=')) {
+      const [value, next] = flagValue(argv, i, '--output')
+      if (!['text', 'json', 'yaml'].includes(value)) die(`unknown output format: ${value} (text, json, yaml)`)
+      opts.output = value
+      i = next
+      continue
+    }
+    if (arg === '-i' || arg === '--input' || arg.startsWith('--input=')) {
+      const [value, next] = flagValue(argv, i, '--input')
+      if (!['json', 'yaml'].includes(value)) die(`unknown input format: ${value} (json, yaml)`)
+      opts.input = value
+      i = next
+      continue
+    }
+    if (arg === '--socket' || arg.startsWith('--socket=')) {
+      const [value, next] = flagValue(argv, i, '--socket')
+      opts.socket = value
+      i = next
+      continue
+    }
+    if (arg === '--timeout' || arg.startsWith('--timeout=')) {
+      const [value, next] = flagValue(argv, i, '--timeout')
+      const parsed = Number(value)
+      if (!Number.isFinite(parsed) || parsed < 0) die(`bad --timeout: ${value}`)
+      opts.timeout = parsed
+      i = next
+      continue
+    }
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true
+      i += 1
+      continue
+    }
+    if (arg === '-V' || arg === '--version') {
+      console.log(VERSION)
+      throw { cliExitCode: 0 }
+    }
+    rest.push(arg)
+    i += 1
+  }
+  return { opts, rest }
+}
+
+function parseOptions (argv, spec) {
+  const values = {}
+  const positionals = []
+  let i = 0
+  while (i < argv.length) {
+    const arg = argv[i]
+    if (arg === '--') {
+      positionals.push(...argv.slice(i + 1))
+      break
+    }
+    const keyName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg
+    if (Object.hasOwn(spec, keyName)) {
+      const [key, kind] = spec[keyName]
+      if (kind === 'bool') {
+        values[key] = true
+        i += 1
+        continue
+      }
+      if (arg.includes('=')) {
+        values[key] = arg.slice(arg.indexOf('=') + 1)
+        i += 1
+      } else {
+        if (i + 1 >= argv.length) die(`${keyName} needs a value`)
+        values[key] = argv[i + 1]
+        i += 2
+      }
+      continue
+    }
+    if (arg.startsWith('-') && arg.length > 1 && !/^-\d/.test(arg)) die(`unknown option: ${arg}`)
+    positionals.push(arg)
+    i += 1
+  }
+  return { values, positionals }
+}
+
+const SESSION_OPT = { '--session': ['session', 'value'], '-s': ['session', 'value'] }
+
+function textState (item) {
+  return item.state || (item.running ? 'run' : item.agentAvailable ? 'ok' : 'cold')
+}
+
+function renderSessionLine (item) {
+  const title = item.title || (item.projections && item.projections.values && item.projections.values.title) || '-'
+  const cwd = item.cwd || ''
+  const state = textState(item).padEnd(4)
+  return `${state}  ${item.sessionId}  ${title}${cwd ? `  [${cwd}]` : ''}`
+}
+
+function renderContent (content) {
+  const lines = []
+  for (const block of content || []) {
+    if (block && typeof block === 'object' && block.type === 'text') lines.push(String(block.text ?? ''))
+    else lines.push(JSON.stringify(block))
+  }
+  return lines.join('\n')
+}
+
+/* ---------------------------------------------------------------- commands */
+
+async function cmdLs (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  if (positionals.length > 0) die(`unexpected argument: ${positionals[0]}`)
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.list')
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+    return 0
+  }
+  for (const item of result.items || []) console.log(renderSessionLine(item))
+  return 0
+}
+
+async function cmdSessionShow (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  if (positionals.length !== 1) die('usage: dshcli session show <session>')
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.show', { sessionId: positionals[0] })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(renderSessionLine(result.item || {}))
+  return 0
+}
+
+async function cmdSessionNew (opts, argv) {
+  const spec = {
+    '--cwd': ['cwd', 'value'], '-c': ['cwd', 'value'],
+    '--preset': ['agentPreset', 'value'],
+    '--workspace': ['workspaceId', 'value'],
+  }
+  const { values: options, positionals } = parseOptions(argv, spec)
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const params = {}
+  const aliases = {
+    cwd: ['cwd'],
+    agentPreset: ['agentPreset', 'preset'],
+    workspaceId: ['workspaceId', 'workspace'],
+  }
+  for (const [key, names] of Object.entries(aliases)) {
+    let value = options[key]
+    if (value === undefined) {
+      for (const name of names) {
+        if (payload[name] !== undefined && payload[name] !== null) {
+          value = payload[name]
+          break
+        }
+      }
+    }
+    if (value !== undefined && value !== null && value !== '') params[key] = String(value)
+  }
+  let title = options.title !== undefined ? options.title : payload.title
+  if (positionals.length > 0) title = positionals.join(' ')
+  if (typeof title === 'string' && title.trim() !== '') params.title = title.trim()
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.create', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(result.sessionId ?? '')
+  return 0
+}
+
+async function cmdSessionRename (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session rename <session> <title...>')
+  const rest = positionals.slice(1)
+  const title = rest.length > 0 ? rest.join(' ') : payload.title
+  if (typeof title !== 'string' || title.trim() === '') die('title is required')
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.rename', { sessionId, title: title.trim() })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(`ok ${result.sessionId} ${result.title}`)
+  return 0
+}
+
+async function cmdSessionMessage (opts, argv, forceMode) {
+  const { values: options, positionals } = parseOptions(argv, { '--mode': ['mode', 'value'] })
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session message <session> [--mode queue|steer] [text...]')
+  const rest = positionals.slice(1)
+  let text
+  if (rest.length > 0) text = rest.join(' ')
+  else if (payload.text !== undefined && payload.text !== null) text = String(payload.text)
+  else if (Object.keys(payload).length > 0) text = ''
+  else {
+    if (process.stdin.isTTY) die('no text given (pass text arguments or pipe it on stdin)')
+    text = readStdinText(await readStdinRaw())
+  }
+  if (text.trim() === '') die('text is empty')
+  const mode = forceMode || options.mode || payload.mode || 'queue'
+  if (mode !== 'queue' && mode !== 'steer') die(`unknown mode: ${mode} (queue, steer)`)
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.message', { sessionId, text, mode })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+  } else {
+    const parts = ['ok', String(result.sessionId)]
+    if (result.turn !== undefined && result.turn !== null) parts.push('turn', String(result.turn))
+    if (result.messageId) parts.push('message', String(result.messageId))
+    if (result.queued) parts.push('queued')
+    console.log(parts.join(' '))
+  }
+  return 0
+}
+
+async function cmdSessionNote (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { '--no-wake': ['no_wake', 'bool'] })
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session note <session> [text...] [--no-wake]')
+  const rest = positionals.slice(1)
+  let text
+  if (rest.length > 0) text = rest.join(' ')
+  else if (payload.text !== undefined && payload.text !== null) text = String(payload.text)
+  else {
+    if (process.stdin.isTTY) die('no note text given (pass text arguments or pipe it on stdin)')
+    text = readStdinText(await readStdinRaw())
+  }
+  if (text.trim() === '') die('note text is empty')
+  const params = { sessionId, text }
+  if (options.no_wake || payload.wake === false) params.wake = false
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.note', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+  } else {
+    const parts = ['ok', String(result.sessionId), 'note', String(result.messageId)]
+    if (result.wake === false) parts.push('pending')
+    else if (result.turn !== undefined && result.turn !== null) parts.push('turn', String(result.turn))
+    console.log(parts.join(' '))
+  }
+  return 0
+}
+
+async function cmdSessionCancel (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const sessionId = positionals.length > 0 ? positionals[0] : (payload.sessionId || payload.session)
+  if (!sessionId) die('usage: dshcli session cancel <session>')
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.cancel', { sessionId })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(result.cancelled ? `ok ${result.sessionId} cancelled` : `ok ${result.sessionId}`)
+  return 0
+}
+
+async function cmdSessionSearch (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  const payload = opts.input ? await readMapping(opts.input) : {}
+  const query = positionals.length > 0 ? positionals.join(' ') : String(payload.query || '')
+  if (query.trim() === '') die('usage: dshcli session search <query...>')
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('session.search', { query })
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+  } else {
+    for (const item of result.items || []) console.log(`${item.sessionId}: ${item.snippet ?? ''}`)
+    if (result.hasMore) process.stderr.write('dshcli: hits truncated (hasMore=true)\n')
+  }
+  return 0
+}
+
+/* -------------------------------------------------------------------- cat */
+
+function fmtTime (ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return ''
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return String(ms)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function walkAttachments (value, out) {
+  if (Array.isArray(value)) {
+    for (const item of value) walkAttachments(item, out)
+    return
+  }
+  if (value !== null && typeof value === 'object') {
+    if ((value.type === 'image' || value.type === 'file') && value.attachment && typeof value.attachment === 'object') {
+      const ref = value.attachment
+      if (typeof ref.attachmentId === 'string' && ref.attachmentId !== '' && !out.has(ref.attachmentId)) {
+        out.set(ref.attachmentId, [value.type, ref])
+      }
+    }
+    for (const item of Object.values(value)) walkAttachments(item, out)
+  }
+}
+
+function renderBlock (block, saved) {
+  if (block === null || typeof block !== 'object') return [String(block)]
+  const kind = block.type
+  if (kind === 'text') return String(block.text ?? '').split('\n')
+  if (kind === 'reasoning') return ['[reasoning] ' + String(block.text ?? '')]
+  if (kind === 'image' || kind === 'file') {
+    const ref = block.attachment || {}
+    const aid = ref.attachmentId
+    let desc
+    const q = (v) => (v === undefined || v === null ? '?' : v)
+    if (kind === 'image') {
+      desc = `[image: ${ref.name || aid} ${q(ref.mediaType)} ${q(ref.width)}x${q(ref.height)} ${q(ref.bytes)}B id=${aid}]`
+    } else {
+      desc = `[file: ${ref.name || aid} ${q(ref.bytes)}B id=${aid}]`
+    }
+    const info = saved && saved[aid]
+    if (info) {
+      if (info.path) desc += ` -> ${info.path}`
+      else if (info.error) desc += ` (error: ${info.error})`
+    }
+    return [desc]
+  }
+  return [JSON.stringify(block)]
+}
+
+async function fetchHistory (client, sessionId, maxMessages) {
+  const chunks = []
+  let through = null
+  let before = null
+  for (;;) {
+    const params = { sessionId, maxMessages }
+    if (through !== null) params.throughSeq = through
+    if (before !== null) params.beforeSeq = before
+    const page = await client.request('session.page', params)
+    const pageRecords = page.records || []
+    if (through === null && page.cursor !== undefined && page.cursor !== null) through = page.cursor
+    chunks.push(pageRecords)
+    const seqs = []
+    for (const record of pageRecords) {
+      if (record && record.type === 'event' && record.event && Number.isInteger(record.event.seq)) seqs.push(record.event.seq)
+    }
+    if (!page.hasMore || seqs.length === 0) break
+    before = Math.min(...seqs)
+    if (before <= 0) break
+  }
+  const records = []
+  for (let i = chunks.length - 1; i >= 0; i--) records.push(...chunks[i])
+  const events = []
+  const seenSeqs = new Set()
+  for (const record of records) {
+    if (!record || record.type !== 'event' || !record.event) continue
+    const event = record.event
+    const seq = event.seq
+    if (seenSeqs.has(seq)) continue
+    seenSeqs.add(seq)
+    events.push(event)
+  }
+  return { records, events }
+}
+
+async function saveAttachments (client, sessionId, refs, directory) {
+  try {
+    mkdirSync(directory, { recursive: true })
+  } catch (error) {
+    die(`cannot create attachments directory '${directory}': ${error.message}`)
+  }
+  const saved = {}
+  const usedPaths = new Map()
+  let failed = false
+  for (const [aid, [kind, ref]] of refs) {
+    const entry = { kind }
+    for (const key of ['mediaType', 'name', 'bytes', 'width', 'height']) {
+      if (key in ref) entry[key] = ref[key]
+    }
+    let raw
+    try {
+      const result = await client.request('session.attachment', { sessionId, attachment: ref })
+      if (!result || !result.data) throw new CliError('host returned no attachment data')
+      raw = Buffer.from(result.data, 'base64')
+    } catch (error) {
+      if (!(error instanceof CliError)) throw error
+      entry.error = error.message
+      saved[aid] = entry
+      failed = true
+      process.stderr.write(`dshcli: attachment ${aid}: ${error.message}\n`)
+      continue
+    }
+    let name = basename(String(ref.name || aid)) || aid
+    name = name.replaceAll('\0', '').replaceAll('/', '_')
+    const ext = IMAGE_EXT[ref.mediaType || ''] || ''
+    if (ext && !Object.values(IMAGE_EXT).some((suffix) => name.toLowerCase().endsWith(suffix))) name += ext
+    let candidate = join(directory, name)
+    if (usedPaths.has(candidate) && usedPaths.get(candidate) !== aid) {
+      const dot = candidate.lastIndexOf('.')
+      const root = dot > dirname(candidate).length ? candidate.slice(0, dot) : candidate
+      const suffix = dot > dirname(candidate).length ? candidate.slice(dot) : ''
+      candidate = `${root}-${aid.slice(0, 8)}${suffix}`
+    }
+    usedPaths.set(candidate, aid)
+    try {
+      writeFileSync(candidate, raw)
+    } catch (error) {
+      entry.error = `cannot write ${candidate}: ${error.message}`
+      saved[aid] = entry
+      failed = true
+      process.stderr.write(`dshcli: attachment ${aid}: ${entry.error}\n`)
+      continue
+    }
+    entry.path = resolvePath(candidate)
+    saved[aid] = entry
+  }
+  return { saved, failed }
+}
+
+function renderHistory (events, saved, showReasoning, showAll, headerTitle) {
+  const lines = []
+  let seenTitle = headerTitle
+  for (const event of events) {
+    const etype = event.type
+    const data = event.data || {}
+    const ts = fmtTime(event.time)
+    if (etype === 'session/title') {
+      const title = data.title ?? ''
+      if (title === seenTitle) continue
+      seenTitle = title
+      lines.push(`# title: ${title} [${ts}]`)
+    } else if (etype === 'user/message') {
+      lines.push('')
+      lines.push(`== user [${ts}] ==`)
+      for (const block of data.content || []) lines.push(...renderBlock(block, saved))
+    } else if (etype === 'assistant/message') {
+      let message = data.message || {}
+      if (typeof message !== 'object' || Array.isArray(message)) message = {}
+      const blocks = message.content !== undefined ? message.content : (data.content || [])
+      lines.push('')
+      lines.push(`== assistant [${ts}] ==`)
+      for (const block of blocks || []) {
+        if (block && typeof block === 'object' && block.type === 'reasoning' && !showReasoning) continue
+        lines.push(...renderBlock(block, saved))
+      }
+    } else if (etype === 'tool/call') {
+      lines.push('')
+      lines.push(`-- tool call ${data.name} [${ts}] --`)
+      let args = data.arguments
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args)
+        } catch {}
+      }
+      if (args !== null && typeof args === 'object') lines.push(JSON.stringify(args, null, 1))
+      else if (args !== undefined && args !== null) lines.push(String(args))
+    } else if (etype === 'tool/result') {
+      let message = data.message
+      message = message !== null && typeof message === 'object' && !Array.isArray(message) ? message : {}
+      const blocks = message.content || []
+      const isError = Boolean(message.isError) || Boolean(data.isError)
+      lines.push(`-- tool result${isError ? ' (error)' : ''} [${ts}] --`)
+      for (const block of blocks) lines.push(...renderBlock(block, saved))
+    } else if (showAll) {
+      lines.push(`[${event.seq} ${ts}] ${etype} ${pyJson(data)}`)
+    }
+  }
+  return lines
+}
+
+async function cmdCat (opts, argv) {
+  const spec = {
+    '--attachments': ['attachments', 'value'],
+    '--reasoning': ['reasoning', 'bool'],
+    '--all': ['all', 'bool'],
+    '--max': ['max', 'value'],
+  }
+  const { values: options, positionals } = parseOptions(argv, spec)
+  if (positionals.length !== 1) die('usage: dshcli cat <session> [--attachments DIR] [--reasoning] [--all]')
+  let maxMessages = 200
+  if (options.max !== undefined) {
+    const parsed = Number(options.max)
+    if (!Number.isInteger(parsed)) die(`bad --max: ${options.max}`)
+    maxMessages = Math.max(1, parsed)
+  }
+  const client = await Client.connect(opts)
+  let item, records, events, saved = {}, attachmentFailed = false
+  try {
+    const shown = await client.request('session.show', { sessionId: positionals[0] })
+    item = shown.item || {}
+    const sessionId = item.sessionId || positionals[0]
+    ;({ records, events } = await fetchHistory(client, sessionId, maxMessages))
+    const refs = new Map()
+    for (const event of events) walkAttachments(event, refs)
+    if (options.attachments) {
+      const savedResult = await saveAttachments(client, sessionId, refs, options.attachments)
+      saved = savedResult.saved
+      attachmentFailed = savedResult.failed
+    }
+    const result = { sessionId, title: item.title ?? null, records }
+    if (options.attachments) result.attachments = saved
+    if (opts.output !== 'text') {
+      emit(result, opts.output)
+    } else {
+      console.log(`# session ${sessionId}`)
+      if (item.title) console.log(`# title: ${item.title}`)
+      for (const line of renderHistory(events, saved, Boolean(options.reasoning), Boolean(options.all), item.title ?? null)) {
+        console.log(line)
+      }
+    }
+  } finally {
+    client.close()
+  }
+  return attachmentFailed ? 1 : 0
+}
+
+/* ------------------------------------------------------------------ tools */
+
+async function cmdToolsList (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { ...SESSION_OPT })
+  if (positionals.length > 0) die(`unexpected argument: ${positionals[0]}`)
+  const params = {}
+  if (options.session) params.sessionId = options.session
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('tool.list', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+    return 0
+  }
+  for (const tool of result.tools || []) {
+    const first = String(tool.description || '').trim().split('\n', 1)[0]
+    const short = first.length <= 100 ? first : first.slice(0, 97) + '...'
+    console.log(short ? `${tool.name}: ${short}` : String(tool.name))
+  }
+  return 0
+}
+
+async function cmdToolsShow (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { ...SESSION_OPT })
+  if (positionals.length !== 1) die('usage: dshcli tools show <name> [--session <session>]')
+  const params = { name: positionals[0] }
+  if (options.session) params.sessionId = options.session
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('tool.describe', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+    return 0
+  }
+  console.log(result.name)
+  console.log()
+  console.log(result.description ?? '')
+  console.log()
+  console.log('parameters:')
+  process.stdout.write(YAML.stringify(result.parameters ?? {}, { lineWidth: 0 }))
+  return 0
+}
+
+async function cmdToolsCall (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { ...SESSION_OPT, '--wait': ['wait', 'bool'] })
+  if (positionals.length === 0) die('usage: dshcli tools call <name> [--session <session>] [args-json|-]')
+  const name = positionals[0]
+  let args = {}
+  const fmt = opts.input || 'json'
+  if (positionals.length > 2) die(`unexpected argument: ${positionals[2]}`)
+  if (positionals.length === 2 && positionals[1] !== '-') {
+    args = parseStructured(positionals[1], fmt)
+  } else if (positionals.length === 2 || !process.stdin.isTTY) {
+    const raw = await readStdinRaw()
+    if (raw.trim() !== '') args = parseStructured(raw, fmt)
+  }
+  if (args === null || args === undefined) args = {}
+  if (typeof args !== 'object' || Array.isArray(args)) die(`tool arguments must be a mapping, got ${typeName(args)}`)
+  const params = { name, arguments: args }
+  if (options.session) params.sessionId = options.session
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('tool.call', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+  } else {
+    const text = renderContent(result.content)
+    if (text) console.log(text)
+    if (result.error) {
+      const error = result.error || {}
+      const info = error.info || {}
+      const code = info.code || ''
+      const message = error.message || JSON.stringify(error)
+      process.stderr.write(`error ${code}: ${message}\n`)
+    }
+  }
+  return result.isError ? 1 : 0
+}
+
+/* ----------------------------------------------------------------- prompt */
+
+async function cmdPrompt (opts, argv) {
+  const { values: options, positionals } = parseOptions(argv, { '--sections': ['sections', 'bool'] })
+  if (positionals.length > 1) die('usage: dshcli prompt [<session>] [--sections]')
+  const params = {}
+  if (positionals.length === 1) params.sessionId = positionals[0]
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('prompt.get', params)
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') {
+    emit(result, opts.output)
+    return 0
+  }
+  if (options.sections) {
+    for (const section of result.sections || []) {
+      console.log(`=== ${section.name} (order ${section.order}) ===`)
+      console.log()
+      console.log(section.text ?? '')
+      console.log()
+    }
+  } else {
+    console.log(result.prompt ?? '')
+  }
+  return 0
+}
+
+/* ------------------------------------------------------------------ watch */
+
+async function cmdWatch (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  const events = positionals.length > 0 ? positionals : ['*']
+  const client = await Client.connect(opts)
+  try {
+    await client.request('subscribe', { events })
+    try { client.socket.setTimeout(0) } catch {}
+    for (;;) {
+      const frame = await client.nextFrame()
+      if (!frame || typeof frame !== 'object' || !('event' in frame)) {
+        if (frame && frame.ok === false) {
+          const error = frame.error || {}
+          die(`${error.code || 'error'}: ${error.message || ''}`)
+        }
+        continue
+      }
+      if (opts.output === 'json') {
+        console.log(JSON.stringify(frame))
+      } else if (opts.output === 'yaml') {
+        process.stdout.write('---\n')
+        process.stdout.write(YAML.stringify(frame, { lineWidth: 0 }))
+      } else {
+        console.log(`${frame.event} ${pyJson(frame.data)}`)
+      }
+    }
+  } finally {
+    client.close()
+  }
+}
+
+async function cmdPing (opts, argv) {
+  parseOptions(argv, {})
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request('ping')
+  } finally {
+    client.close()
+  }
+  if (opts.output !== 'text') emit(result, opts.output)
+  else console.log(`dshcli ${result.version} pid=${result.pid} socket=${result.socket}`)
+  return 0
+}
+
+async function cmdRpc (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  if (positionals.length === 0) die('usage: dshcli rpc <method> [params-json]')
+  const method = positionals[0]
+  const fmt = opts.input || 'json'
+  let params = {}
+  if (positionals.length > 2) die(`unexpected argument: ${positionals[2]}`)
+  if (positionals.length === 2) {
+    params = parseStructured(positionals[1], fmt)
+  } else if (opts.input && !process.stdin.isTTY) {
+    const raw = await readStdinRaw()
+    if (raw.trim() !== '') params = parseStructured(raw, fmt)
+  }
+  if (params === null || params === undefined) params = {}
+  const client = await Client.connect(opts)
+  let result
+  try {
+    result = await client.request(method, params)
+  } finally {
+    client.close()
+  }
+  emit(result, opts.output)
+  return 0
+}
+
+/* ------------------------------------------------------------- completion */
+
+async function tryRequest (opts, method, params, timeout = 1.0) {
+  let client
+  try {
+    client = await Client.connect({ socket: opts.socket, timeout })
+    return await client.request(method, params)
+  } catch {
+    return null
+  } finally {
+    if (client) client.close()
+  }
+}
+
+function scanCompletionTokens (tokens) {
+  const positionals = []
+  const options = {}
+  let i = 0
+  while (i < tokens.length) {
+    const token = tokens[i]
+    if (TAKES_VALUE.has(token)) {
+      options[token] = i + 1 < tokens.length ? tokens[i + 1] : null
+      i += 2
+      continue
+    }
+    if (token.startsWith('--') && token.includes('=')) {
+      const at = token.indexOf('=')
+      options[token.slice(0, at)] = token.slice(at + 1)
+      i += 1
+      continue
+    }
+    if (token.startsWith('-') && token !== '-') {
+      options[token] = true
+      i += 1
+      continue
+    }
+    positionals.push(token)
+    i += 1
+  }
+  return { positionals, options }
+}
+
+function optionCandidates (positionals) {
+  const opts = [...GLOBAL_OPTIONS]
+  const cmd = positionals[0] ?? null
+  const sub = positionals[1] ?? null
+  if (cmd === 'session' && sub === 'new') opts.push('--cwd', '-c', '--preset', '--workspace')
+  if (cmd === 'session' && sub === 'note') opts.push('--no-wake')
+  if (cmd === 'session' && (sub === 'message' || sub === 'steer')) opts.push('--mode')
+  if (cmd === 'tools') {
+    opts.push('--session', '-s')
+    if (sub === 'call') opts.push('--wait')
+  }
+  if (cmd === 'cat') opts.push('--attachments', '--reasoning', '--all', '--max')
+  if (cmd === 'prompt') opts.push('--sections')
+  return opts
+}
+
+async function sessionCandidates (opts, cur) {
+  const result = await tryRequest(opts, 'session.list')
+  if (!result || typeof result !== 'object') return []
+  const out = []
+  for (const item of result.items || []) {
+    const sid = item.sessionId || ''
+    if (!sid) continue
+    const bare = sid.startsWith('session-') ? sid.slice(8) : sid
+    if (cur && !(sid.startsWith(cur) || bare.startsWith(cur))) continue
+    let title = item.title || ''
+    if (!title) title = (item.projections && item.projections.values && item.projections.values.title) || ''
+    out.push([sid, title])
+  }
+  return out
+}
+
+async function toolCandidates (opts, sessionId, cur) {
+  const params = {}
+  if (sessionId) params.sessionId = sessionId
+  const result = await tryRequest(opts, 'tool.list', params)
+  if (!result || typeof result !== 'object') return []
+  const out = []
+  for (const tool of result.tools || []) {
+    const name = tool.name || ''
+    if (!name || (cur && !name.startsWith(cur))) continue
+    const desc = String(tool.description || '').trim().split('\n', 1)[0]
+    out.push([name, desc.slice(0, 80)])
+  }
+  return out
+}
+
+async function eventCandidates (opts, cur) {
+  let events = EVENTS_FALLBACK
+  const result = await tryRequest(opts, 'methods')
+  if (result && typeof result === 'object' && Array.isArray(result.events)) events = result.events
+  return events.filter((e) => !cur || e.startsWith(cur)).map((e) => [e, ''])
+}
+
+async function completeWords (opts, words) {
+  if (words.length === 0) words = ['']
+  const cur = words[words.length - 1]
+  const tokens = words.slice(0, -1)
+  const { positionals, options } = scanCompletionTokens(tokens)
+  const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null
+
+  if (prev !== null && Object.hasOwn(VALUE_OPTIONS, prev) && VALUE_OPTIONS[prev]) {
+    return VALUE_OPTIONS[prev].filter((v) => v.startsWith(cur)).map((v) => [v, ''])
+  }
+  if (cur.startsWith('-')) {
+    const seen = new Set()
+    const out = []
+    for (const option of optionCandidates(positionals)) {
+      if (option.startsWith(cur) && !seen.has(option)) {
+        seen.add(option)
+        out.push([option, ''])
+      }
+    }
+    return out
+  }
+
+  const index = positionals.length
+  const cmd = positionals[0] ?? null
+  const filtered = (items) => items.filter(([value]) => value.startsWith(cur))
+
+  if (index === 0) return filtered(TOP_COMMANDS.map((c) => [c, COMMAND_DESC[c] || '']))
+  if (index === 1) {
+    if (cmd === 'session') return filtered(SESSION_SUBCOMMANDS.map((c) => [c, '']))
+    if (cmd === 'tools') return filtered(TOOLS_SUBCOMMANDS.map((c) => [c, '']))
+    if (cmd === 'completion') return filtered([['bash', 'bash completion script'], ['zsh', 'zsh completion script']])
+    if (cmd === 'cat' || cmd === 'prompt') return sessionCandidates(opts, cur)
+    if (cmd === 'watch') return eventCandidates(opts, cur)
+    if (cmd === 'help') return filtered(Object.keys(HELP).sort().map((k) => [k, '']))
+    return []
+  }
+  if (index === 2) {
+    if (cmd === 'session') {
+      const sub = positionals[1]
+      if (['show', 'rename', 'message', 'steer', 'note', 'cancel'].includes(sub)) return sessionCandidates(opts, cur)
+      return []
+    }
+    if (cmd === 'tools') {
+      const sub = positionals[1]
+      if (sub === 'show' || sub === 'call') {
+        const sessionId = options['--session'] || options['-s']
+        return toolCandidates(opts, sessionId, cur)
+      }
+      return []
+    }
+    if (cmd === 'help') return filtered(Object.keys(HELP).sort().map((k) => [k, '']))
+    return []
+  }
+  if (index >= 3 && cmd === 'help') return filtered(Object.keys(HELP).sort().map((k) => [k, '']))
+  return []
+}
+
+function cmdCompletion (opts, argv) {
+  const { positionals } = parseOptions(argv, {})
+  if (positionals.length !== 1 || !['bash', 'zsh'].includes(positionals[0])) die('usage: dshcli completion <bash|zsh>')
+  process.stdout.write(positionals[0] === 'bash' ? BASH_COMPLETION : ZSH_COMPLETION)
+  return 0
+}
+
+async function cmdComplete (opts, argv) {
+  let withDesc = false
+  let rest = argv.slice()
+  while (rest.length > 0 && (rest[0] === '--with-desc' || rest[0] === '--descriptions')) {
+    withDesc = true
+    rest.shift()
+  }
+  if (rest.length > 0 && rest[0] === '--') rest = rest.slice(1)
+  const candidates = await completeWords(opts, rest)
+  if (withDesc) {
+    for (const [value, desc] of candidates) {
+      const text = String(desc).replaceAll('\t', ' ').replaceAll('\n', ' ')
+      console.log(text ? `${value}\t${text}` : value)
+    }
+  } else {
+    for (const [value] of candidates) console.log(value)
+  }
+  return 0
+}
+
+/* ------------------------------------------------------------------- help */
+
+function cmdHelp (argv) {
+  if (argv.length === 0) {
+    process.stdout.write(USAGE)
+    return 0
+  }
+  const topic = argv.join(' ')
+  if (Object.hasOwn(HELP, topic)) {
+    process.stdout.write(HELP[topic])
+    return 0
+  }
+  if (argv.length === 1 && ['ls', 'session', 'tools', 'watch', 'ping', 'rpc', 'completion', 'prompt', 'cat'].includes(argv[0])) {
+    const matches = Object.keys(HELP).filter((k) => k === argv[0] || k.startsWith(argv[0] + ' '))
+    if (matches.length > 0) {
+      for (const key of matches) process.stdout.write(HELP[key].replace(/\s+$/, '') + '\n\n')
+      return 0
+    }
+  }
+  process.stderr.write(`no help for '${topic}'\n`)
+  return 1
+}
+
+/* ------------------------------------------------------------------- main */
+
+async function main (argv) {
+  if (argv.length > 0 && (argv[0] === '__complete' || argv[0] === '__completion')) {
+    const base = { output: 'text', input: null, socket: DEFAULT_SOCKET(), timeout: 1.0, help: false }
+    return await cmdComplete(base, argv.slice(1))
+  }
+  const { opts, rest } = parseGlobal(argv)
+  if (opts.help) return cmdHelp(rest)
+  if (rest.length === 0) {
+    process.stdout.write(USAGE)
+    return 0
+  }
+  const command = rest[0]
+  const args = rest.slice(1)
+  if (command === 'help') return cmdHelp(args)
+  if (command === 'ls' || command === 'list') return await cmdLs(opts, args)
+  if (command === 'cat') return await cmdCat(opts, args)
+  if (command === 'session') {
+    if (args.length === 0) return cmdHelp(['session'])
+    const sub = args[0]
+    const subArgs = args.slice(1)
+    if (sub === 'list') return await cmdLs(opts, subArgs)
+    if (sub === 'show') return await cmdSessionShow(opts, subArgs)
+    if (sub === 'new') return await cmdSessionNew(opts, subArgs)
+    if (sub === 'rename') return await cmdSessionRename(opts, subArgs)
+    if (sub === 'message' || sub === 'prompt') return await cmdSessionMessage(opts, subArgs)
+    if (sub === 'steer') return await cmdSessionMessage(opts, subArgs, 'steer')
+    if (sub === 'note') return await cmdSessionNote(opts, subArgs)
+    if (sub === 'cancel') return await cmdSessionCancel(opts, subArgs)
+    if (sub === 'search') return await cmdSessionSearch(opts, subArgs)
+    die(`unknown session command: ${sub}`)
+  }
+  if (command === 'tools') {
+    if (args.length === 0) return cmdHelp(['tools'])
+    const sub = args[0]
+    const subArgs = args.slice(1)
+    if (sub === 'list') return await cmdToolsList(opts, subArgs)
+    if (sub === 'show') return await cmdToolsShow(opts, subArgs)
+    if (sub === 'call') return await cmdToolsCall(opts, subArgs)
+    die(`unknown tools command: ${sub}`)
+  }
+  if (command === 'prompt') return await cmdPrompt(opts, args)
+  if (command === 'watch') return await cmdWatch(opts, args)
+  if (command === 'ping') return await cmdPing(opts, args)
+  if (command === 'rpc') return await cmdRpc(opts, args)
+  if (command === 'completion') return cmdCompletion(opts, args)
+  die(`unknown command: ${command} (try: dshcli help)`)
+}
+
+process.stdout.on('error', (error) => {
+  if (error && error.code === 'EPIPE') process.exit(1)
+  throw error
+})
+
+main(process.argv.slice(2)).then(
+  (code) => { process.exitCode = code },
+  (error) => {
+    if (error && typeof error === 'object' && error.cliExitCode !== undefined) {
+      process.exitCode = error.cliExitCode
+      return
+    }
+    if (error instanceof CliError) {
+      process.stderr.write(`dshcli: ${localizeError(error.message)}\n`)
+      process.exitCode = 1
+      return
+    }
+    process.stderr.write(`dshcli: internal error: ${error && error.stack ? error.stack : String(error)}\n`)
+    process.exitCode = 1
+  },
+)

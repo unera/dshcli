@@ -1,0 +1,50 @@
+{
+  "name": "@dr-co/dshcli",
+  "version": "0.2.1",
+  "description": "Unix-socket gateway into a running DSH host: sessions, agent tools, and lifecycle hooks, plus the dshcli command-line client (Node).",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "cli"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "cli",
+    "cordis"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "bin": {
+    "dshcli": "./cli/dshcli"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "UNera",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unera/dshcli.git"
+  },
+  "homepage": "https://github.com/unera/dshcli#readme",
+  "bugs": {
+    "url": "https://github.com/unera/dshcli/issues"
+  }
+}

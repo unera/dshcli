@@ -1,0 +1,5 @@
+# Bundle layer for @dr-co/dshcli: installing this package mounts the plugin.
+# `socketPath` is the only knob; empty means $DSHCLI_SOCKET or ~/.dshcli.sock.
+- insert:
+    - id: dshcli
+      name: '@dr-co/dshcli'

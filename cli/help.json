@@ -1,0 +1,174 @@
+{
+ "en": {
+  "usage": "dshcli — control a running DSH host over its unix socket\n\nusage: dshcli [global options] <command> [args]\n\nglobal options:\n  -o, --output FMT      output format: text (default), json, yaml\n  -i, --input FMT       structured input format: json or yaml (stdin or payload arg)\n  --socket PATH         unix socket (default: $DSHCLI_SOCKET or ~/.dshcli.sock)\n  --timeout SEC         response timeout in seconds (default 120, 0 = forever)\n  -h, --help            show help (with a command name: help for that command)\n\nsessions:\n  ls, session list                           list sessions (state, id, title, cwd)\n  session show <session>                     one session with all its parameters\n  session new [title...] [--cwd DIR] [--preset NAME] [--workspace ID]\n                                             create a session, print its id\n  session rename <session> <title...>        set the session title\n  session message <session> [--mode queue|steer] [text...]\n                                             send a user message to a session\n  session steer <session> [text...]          same as message --mode steer\n  session note <session> [text...]           plugin note (not a user message; wakes the\n                                             session); --no-wake = context only\n  session cancel <session>                   cancel the active turn\n  session search <query...>                  search session content\n  cat <session> [--attachments DIR] [--reasoning] [--all]\n                                             print the full session history\n\ntools:\n  tools list [--session <session>]           list tools available to the agent\n  tools show <name> [--session <session>]    full description and JSON Schema\n  tools call <name> [--session <session>] [args-json|-] [--wait]\n                                             call a tool; args from arg or stdin\n\nhooks and host:\n  prompt [<session>] [--sections]            system prompt (with -o yaml: per-section source)\n  watch [event...]                           stream hook events (default: all)\n  ping                                       host plugin version and pid\n  rpc <method> [params-json]                 raw socket method call\n  completion <bash|zsh>                      print shell completion script\n  help [command]                             this help or one command's help\n\n<session> is a full id, a unique id prefix, or a unique title substring.\nText arguments may come from stdin when omitted (for example a piped message).\nWith -i json|yaml, stdin (or the payload argument) is parsed as a mapping; see\neach command's own help: dshcli help <command>.\n",
+  "help": {
+   "ls": "dshcli ls [-o FMT]\n\nLists sessions. Text output: state (run/ok/cold), session id, title, cwd.\n-o json|yaml returns the raw rows: sessionId, updatedAt, running,\nagentAvailable, blank, cwd, parentSessionId?/origin?, projections (token\nusage, model selection, title, agentPreset, ...) plus derived title and state.\n",
+   "session list": "dshcli session list [-o FMT]\n\nSame as `dshcli ls`.\n",
+   "session show": "dshcli session show <session> [-o FMT]\n\nShows one session row with all parameters (title, cwd, projections).\n",
+   "session new": "dshcli session new [title...] [--cwd DIR] [--preset NAME] [--workspace ID] [-o FMT]\n\nCreates a session and prints its id (text output). Options:\n  --cwd DIR       session working directory (absolute or relative to the host cwd)\n  --preset NAME   agent preset, e.g. assistant\n  --workspace ID  workspace to join (exclusive with --cwd)\n  title...        optional title, applied with session.rename right away\n\nStructured input with -i json|yaml reads a mapping from stdin before parsing\narguments: {\"title\": \"...\", \"cwd\": \"...\", \"agentPreset\": \"...\",\n\"workspaceId\": \"...\"}; positional arguments and flags override it.\nWith -o json|yaml the result is {\"sessionId\": ..., \"agentPreset\"?, \"title\"?}.\n",
+   "session rename": "dshcli session rename <session> <title...> [-o FMT]\n\nSets the session title. -i json|yaml accepts {\"sessionId\", \"title\"} from stdin.\n",
+   "session message": "dshcli session message <session> [--mode queue|steer] [text...] [-o FMT]\n\nSends a user message (prompt) to the session.\n  --mode queue    queue behind the current turn (default)\n  --mode steer    steer the running turn at its next step (wakes an idle session)\n\nThe text comes from the arguments (joined with spaces), or from stdin when no\ntext argument is given: `echo 'привет' | dshcli session message <session>`.\nWith -i json|yaml stdin is a mapping: {\"sessionId\": \"...\", \"text\": \"...\",\n\"mode\": \"queue|steer\"}; positional text wins over the mapping.\n\nResult: {sessionId, mode, accepted, messageId, turn, queued}. `turn` is the\nturn number the message belongs to (or will belong to when queued). Text\noutput: \"ok <sessionId> turn <N> message <messageId>\".\n",
+   "session steer": "dshcli session steer <session> [text...] [-o FMT]\n\nShortcut for `dshcli session message <session> --mode steer ...`.\n",
+   "session note": "dshcli session note <session> [text...] [--no-wake] [-o FMT]\n\nSends a note to the session: a model-facing user-role message with source\n{kind: \"dshcli\", form: \"notice\", summary} - NOT a user message.\n\nBy default the note wakes the session and runs its own turn (agent.followup,\nlike a scheduled reminder). --no-wake instead queues it as context for the next\npre-step without waking an idle agent (agent.inject): a running agent claims it\nat the nearest later step boundary, an idle agent keeps it until the next\nmessage/note wakes it.\n\nText comes from the arguments or from stdin when no text argument is given.\n-i json|yaml accepts {\"sessionId\": \"...\", \"text\": \"...\"}.\nResult: {sessionId, messageId, wake, accepted?, turn?, queued?, status}.\nText output: \"ok <sessionId> note <messageId> turn <N>\".\n",
+   "session cancel": "dshcli session cancel <session> [-o FMT]\n\nCancels the active turn of the session (pending inbox stays).\n",
+   "session search": "dshcli session search <query...> [-o FMT]\n\nSearches session message content. Text output: one \"sessionId: snippet\" per hit.\n",
+   "cat": "dshcli cat <session> [--attachments DIR] [--reasoning] [--all] [-o FMT]\n\nPrints the whole session history, oldest event first.\n\nText output is a transcript: user and assistant messages, tool calls with\ntheir arguments, tool results, title changes, and image/file references.\n  --reasoning          also show model reasoning blocks\n  --all                also show bookkeeping events (turns, steps, jobs, ...)\n  --attachments DIR    fetch every image/file referenced in the history from the\n                       host and save it into DIR (file name: attachment name or\n                       id, with an extension from the media type); the transcript\n                       then shows the saved path. Exit code is 1 if any\n                       attachment could not be fetched or written.\n\n-o json|yaml prints {sessionId, title, records, attachments?}:\nrecords are the raw session events; attachments is the map\n{attachmentId: {kind, mediaType?, name?, bytes?, width?, height?, path?|error?}}.\n\nThe history is walked backward page by page (session.page) and reversed, so it\ncovers the entire log of a live or a cold session.\n",
+   "tools list": "dshcli tools list [--session <session>] [-o FMT]\n\nLists tools. Without --session: global registry. With --session: the tools\nthat session's agent sees (this resumes a cold session, like opening it).\nText output: one line per tool, \"name: short description\".\n",
+   "tools show": "dshcli tools show <name> [--session <session>] [-o FMT]\n\nFull description (the text the model receives) and the JSON Schema of a tool.\nText output prints name, description and parameters as YAML.\n-o json|yaml also carries timeoutMs and outputSchema when the tool declares them.\n",
+   "tools call": "dshcli tools call <name> [--session <session>] [args-json|-] [--wait] [-i FMT] [-o FMT]\n\nCalls a tool directly, outside any model turn. Arguments:\n  args-json    optional positional argument with JSON (or YAML with -i yaml)\n  -            read the arguments from stdin in the -i format (default json)\n  omitted      {} when stdin is a terminal, else stdin parsed in the -i\n               format (json by default)\n  --session    bind the call to the session's agent: it runs in that session's\n               working directory and scope, and the session is resumed if cold\n  --wait       do not exit before the tool result arrives (default: wait; the\n               flag exists for scripts that pass it explicitly)\n\nText output prints the tool's content blocks (text blocks verbatim, others as\nJSON). A tool error result is printed and the exit code is 1.\n-o json|yaml prints {callId, name, sessionId, isError, content, error?, value?, meta?}.\n",
+   "prompt": "dshcli prompt [<session>] [--sections] [-o FMT]\n\nPrints the system prompt.\n  without <session>   global assembly (no agent scope)\n  with <session>      the prompt as assembled for that session's agent\n                      (a cold session is resumed first)\n  --sections          text output with a header per section\n                      (\"=== <section name> (order N) ===\")\n\n-o json|yaml returns {sessionId, prompt, sections, contexts, tools}:\n  sections  [{name, order, text}]  - one entry per contributing prompt section;\n            the name says who contributed it (plugin/subsystem, e.g. \"dshcli\",\n            \"dsh-nodes\", \"tool:filestore\", \"dsh-assistants:personas\")\n  contexts  [{name, text}]         - runtime context contributions\n  tools     [name...]              - tool names declared for this assembly\nText output (no --sections) is the rendered prompt: sections joined by a blank line.\n",
+   "watch": "dshcli watch [event...] [-o FMT]\n\nSubscribes to hook events and prints them as they arrive.\nText output: \"<event> {json data}\" per line. Known events:\n  session.created session.disposed agent.created agent.disposed agent.status\n  session.title session.message tool.result\nDefault is all events (*).\n",
+   "ping": "dshcli ping [-o FMT]\n\nReports the host plugin version, pid and socket path.\n",
+   "rpc": "dshcli rpc <method> [params-json] [-i FMT] [-o FMT]\n\nCalls a raw socket method with a JSON/YAML params object (positional argument,\nor stdin with -i). `dshcli rpc methods` lists methods and events.\n",
+   "completion": "dshcli completion <bash|zsh>\n\nPrints a shell completion script for dshcli.\n\nbash:\n  eval \"$(dshcli completion bash)\"                     # in ~/.bashrc\n  dshcli completion bash | sudo tee /usr/share/bash-completion/completions/dshcli\n\nzsh:\n  eval \"$(dshcli completion zsh)\"                      # in ~/.zshrc, after compinit\n  dshcli completion zsh | sudo tee /usr/local/share/zsh/site-functions/_dshcli\n\nThe scripts call the hidden `dshcli __complete -- <words...>` helper, which\nsuggests commands, subcommands, option flags, session ids (live from the host,\nwith titles as descriptions), tool names (for `tools show|call`, honouring\n--session), hook event names (for `watch`) and option values (-o, -i, --mode).\nSocket failures are silent: completion never prints errors.\n",
+   "help": "dshcli help [command]\n\nShows general help or help for one command. Topic names: ls, session list,\nsession show, session new, session rename, session message, session steer,\nsession note, session cancel, session search, prompt, tools list, tools show,\ntools call, watch, ping, rpc, cat, completion.\n"
+  }
+ },
+ "ru": {
+  "usage": "dshcli — управление запущенным хостом DSH через unix-сокет\n\nиспользование: dshcli [глобальные опции] <команда> [аргументы]\n\nглобальные опции:\n  -o, --output FMT      формат вывода: text (по умолчанию), json, yaml\n  -i, --input FMT       формат структурированного ввода: json или yaml (stdin или payload-аргумент)\n  --socket PATH         unix-сокет (по умолчанию $DSHCLI_SOCKET или ~/.dshcli.sock)\n  --timeout SEC         таймаут ответа в секундах (по умолчанию 120, 0 = бесконечно)\n  -h, --help            справка (с именем команды — справка по ней)\n\nсессии:\n  ls, session list                           список сессий (state, id, title, cwd)\n  session show <session>                     одна сессия со всеми параметрами\n  session new [title...] [--cwd DIR] [--preset NAME] [--workspace ID]\n                                             создать сессию, напечатать id\n  session rename <session> <title...>        сменить заголовок сессии\n  session message <session> [--mode queue|steer] [text...]\n                                             отправить сообщение пользователя в сессию\n  session steer <session> [text...]          то же, что message --mode steer\n  session note <session> [text...]           записка от плагина (не сообщение user;\n                                             будит сессию); --no-wake = только контекст\n  session cancel <session>                   отменить активный ход\n  session search <query...>                  поиск по содержимому сессий\n  cat <session> [--attachments DIR] [--reasoning] [--all]\n                                             напечатать весь history сессии\n\nинструменты:\n  tools list [--session <session>]           список инструментов агента\n  tools show <name> [--session <session>]    полное описание и JSON Schema\n  tools call <name> [--session <session>] [args-json|-] [--wait]\n                                             вызвать инструмент; аргументы из аргумента или stdin\n\nхуки и хост:\n  prompt [<session>] [--sections]            системный промпт (с -o yaml — по секциям)\n  watch [event...]                           поток событий-хуков (по умолчанию все)\n  ping                                       версия плагина и pid\n  rpc <method> [params-json]                 сырой вызов метода сокета\n  completion <bash|zsh>                      скрипт автодополнения оболочки\n  help [command]                             справка (общая или по команде)\n\n<session> — полный id, уникальный префикс id или уникальная подстрока заголовка.\nТекст без аргументов читается со stdin (например: echo 'привет' | dshcli session message <session>).\nС -i json|yaml stdin (или payload-аргумент) разбирается как mapping; поля — в dshcli help <команда>.\nЯзык справки и сообщений: от локали (ru* → русский) или DSHCLI_LANG=ru|en.\n",
+  "help": {
+   "ls": "dshcli ls [-o FMT]\n\nСписок сессий. Текстовый вывод: state (run/ok/cold), id сессии, заголовок, cwd.\n-o json|yaml отдаёт полные строки: sessionId, updatedAt, running, agentAvailable,\nblank, cwd, parentSessionId?/origin?, projections (token usage, model selection,\ntitle, agentPreset, ...) плюс производные title и state.\n",
+   "session list": "dshcli session list [-o FMT]\n\nТо же, что `dshcli ls`.\n",
+   "session show": "dshcli session show <session> [-o FMT]\n\nПоказывает одну строку сессии со всеми параметрами (title, cwd, projections).\n",
+   "session new": "dshcli session new [title...] [--cwd DIR] [--preset NAME] [--workspace ID] [-o FMT]\n\nСоздаёт сессию и печатает её id (текстовый вывод). Опции:\n  --cwd DIR       рабочий каталог сессии (абсолютный или относительный от cwd хоста)\n  --preset NAME   preset агента, например assistant\n  --workspace ID  workspace, в который войти (взаимоисключимо с --cwd)\n  title...        необязательный заголовок, сразу применяется через session.rename\n\nСтруктурированный ввод -i json|yaml читает со stdin mapping до разбора аргументов:\n{\"title\": \"...\", \"cwd\": \"...\", \"agentPreset\": \"...\", \"workspaceId\": \"...\"};\nпозиционные аргументы и флаги его перекрывают.\nС -o json|yaml результат: {\"sessionId\": ..., \"agentPreset\"?, \"title\"?}.\n",
+   "session rename": "dshcli session rename <session> <title...> [-o FMT]\n\nМеняет заголовок сессии. С -i json|yaml принимает {\"sessionId\", \"title\"} со stdin.\n",
+   "session message": "dshcli session message <session> [--mode queue|steer] [text...] [-o FMT]\n\nОтправляет сообщение пользователя (prompt) в сессию.\n  --mode queue    в очередь за текущим ходом (по умолчанию)\n  --mode steer    вмешаться в текущий ход на следующем шаге (будит и idle-сессию)\n\nТекст берётся из аргументов (склеиваются пробелами) или со stdin, если аргументов нет:\n`echo 'привет' | dshcli session message <session>`.\nС -i json|yaml stdin — mapping: {\"sessionId\": \"...\", \"text\": \"...\",\n\"mode\": \"queue|steer\"}; позиционный текст важнее mapping.\n\nРезультат: {sessionId, mode, accepted, messageId, turn, queued}. `turn` — номер хода,\nкоторому принадлежит (или будет принадлежать в очереди) сообщение. Текст:\n\"ok <sessionId> turn <N> message <messageId>\".\n",
+   "session steer": "dshcli session steer <session> [text...] [-o FMT]\n\nКраткая форма `dshcli session message <session> --mode steer ...`.\n",
+   "session note": "dshcli session note <session> [text...] [--no-wake] [-o FMT]\n\nОтправляет запись в сессию: user-role сообщение для модели с source\n{kind: \"dshcli\", form: \"notice\", summary} — это НЕ сообщение пользователя.\n\nПо умолчанию запись будит сессию и запускает её собственный ход (agent.followup,\nкак напоминание планировщика). С --no-wake кладётся контекстом к следующему\npre-step без пробуждения idle-агента (agent.inject): работающий агент заберёт её\nна ближайшей границе шага, idle-агент держит до следующего message/note.\n\nТекст берётся из аргументов или со stdin, если аргументов нет.\nС -i json|yaml принимает {\"sessionId\": \"...\", \"text\": \"...\"}.\nРезультат: {sessionId, messageId, wake, accepted?, turn?, queued?, status}.\nТекст: \"ok <sessionId> note <messageId> turn <N>\".\n",
+   "session cancel": "dshcli session cancel <session> [-o FMT]\n\nОтменяет активный ход сессии (очередь inbox остаётся).\n",
+   "session search": "dshcli session search <query...> [-o FMT]\n\nПоиск по содержимому сообщений сессий. Текстовый вывод: по строке \"sessionId: snippet\".\n",
+   "cat": "dshcli cat <session> [--attachments DIR] [--reasoning] [--all] [-o FMT]\n\nПечатает всю историю сессии, старые события первыми.\n\nТекстовый вывод — транскрипт: сообщения user и assistant, tool call с аргументами,\nрезультаты инструментов, смена заголовка, ссылки на картинки/файлы.\n  --reasoning          показывать также reasoning-блоки модели\n  --all                показывать также служебные события (ходы, шаги, задания, ...)\n  --attachments DIR    скачать все картинки/файлы из истории с хоста и сохранить\n                       в DIR (имя файла: имя вложения или id + расширение по\n                       mediaType); в транскрипте появится путь. Код возврата 1,\n                       если вложение не удалось получить или записать.\n\n-o json|yaml печатает {sessionId, title, records, attachments?}:\nrecords — сырые события сессии; attachments — map\n{attachmentId: {kind, mediaType?, name?, bytes?, width?, height?, path?|error?}}.\n\nИстория листается назад по страницам (session.page) и разворачивается, так что\nпокрывает весь лог живой или холодной сессии.\n",
+   "tools list": "dshcli tools list [--session <session>] [-o FMT]\n\nСписок инструментов. Без --session — глобальный реестр. С --session — то, что видит\nагент этой сессии (холодная сессия при этом поднимается, как при открытии).\nТекстовый вывод: по строке на инструмент, \"name: краткое описание\".\n",
+   "tools show": "dshcli tools show <name> [--session <session>] [-o FMT]\n\nПолное описание (текст, который получает модель) и JSON Schema инструмента.\nТекстовый вывод печатает name, description и parameters как YAML.\n-o json|yaml также содержит timeoutMs и outputSchema, если инструмент их объявляет.\n",
+   "tools call": "dshcli tools call <name> [--session <session>] [args-json|-] [--wait] [-i FMT] [-o FMT]\n\nВызывает инструмент напрямую, вне хода модели. Аргументы:\n  args-json    необязательный позиционный аргумент с JSON (или YAML при -i yaml)\n  -            прочитать аргументы со stdin в формате -i (по умолчанию json)\n  нет          {} если stdin — терминал, иначе stdin разбирается как -i (json по умолчанию)\n  --session    привязать вызов к агенту сессии: работает в её cwd и scope,\n               холодная сессия поднимается\n  --wait       не выходить до результата инструмента (по умолчанию ждём; флаг для скриптов)\n\nТекстовый вывод печатает content-блоки инструмента (text как есть, остальное JSON).\nОшибочный результат инструмента печатается, код возврата 1.\n-o json|yaml печатает {callId, name, sessionId, isError, content, error?, value?, meta?}.\n",
+   "prompt": "dshcli prompt [<session>] [--sections] [-o FMT]\n\nПечатает системный промпт.\n  без <session>   глобальная сборка (без scope агента)\n  с <session>     промпт, собранный для агента этой сессии (холодная поднимется)\n  --sections      текстовый вывод с заголовком на каждую секцию\n                  (\"=== <имя секции> (order N) ===\")\n\n-o json|yaml возвращает {sessionId, prompt, sections, contexts, tools}:\n  sections  [{name, order, text}]  — по записи на внесшую вклад секцию; name и есть\n            источник (плагин/подсистема: \"dshcli\", \"dsh-nodes\", \"tool:filestore\",\n            \"dsh-assistants:personas\")\n  contexts  [{name, text}]         — вклад рантайм-контекста\n  tools     [name...]              — имена инструментов этой сборки\nТекстовый вывод без --sections — готовый промпт (секции через пустую строку).\n",
+   "watch": "dshcli watch [event...] [-o FMT]\n\nПодписывается на события-хуки и печатает их по мере поступления.\nТекстовый вывод: по строке \"<event> {json data}\". Известные события:\n  session.created session.disposed agent.created agent.disposed agent.status\n  session.title session.message tool.result\nПо умолчанию — все события (*).\n",
+   "ping": "dshcli ping [-o FMT]\n\nСообщает версию плагина на хосте, pid и путь сокета.\n",
+   "rpc": "dshcli rpc <method> [params-json] [-i FMT] [-o FMT]\n\nСырой вызов метода сокета с JSON/YAML-объектом параметров (позиционный аргумент\nили stdin с -i). `dshcli rpc methods` печатает методы и события.\n",
+   "completion": "dshcli completion <bash|zsh>\n\nПечатает скрипт автодополнения для dshcli.\n\nbash:\n  eval \"$(dshcli completion bash)\"                     # в ~/.bashrc\n  dshcli completion bash | sudo tee /usr/share/bash-completion/completions/dshcli\n\nzsh:\n  eval \"$(dshcli completion zsh)\"                      # в ~/.zshrc, после compinit\n  dshcli completion zsh | sudo tee /usr/local/share/zsh/site-functions/_dshcli\n\nСкрипты вызывают скрытую команду `dshcli __complete -- <слова...>`, подсказывая\nкоманды, подкоманды, флаги, id сессий (живой запрос к хосту, в zsh с заголовками\nв описании), имена инструментов (для `tools show|call`, с учётом --session),\nсобытия (для `watch`) и значения опций (-o, -i, --mode). Ошибки сокета тихие:\nавтодополнение никогда не печатает ошибок.\n",
+   "help": "dshcli help [command]\n\nОбщая справка или справка по одной команде. Темы: ls, session list, session show,\nsession new, session rename, session message, session steer, session note,\nsession cancel, session search, cat, tools list, tools show, tools call, prompt,\nwatch, ping, rpc, completion.\n"
+  }
+ },
+ "ruErrors": [
+  [
+   "^usage: ",
+   "использование: "
+  ],
+  [
+   "^unexpected argument: (.*)$",
+   "лишний аргумент: $1"
+  ],
+  [
+   "^unknown option: (.*)$",
+   "неизвестная опция: $1"
+  ],
+  [
+   "^unknown command: (.*) \\(try: dshcli help\\)$",
+   "неизвестная команда: $1 (см.: dshcli help)"
+  ],
+  [
+   "^unknown session command: (.*)$",
+   "неизвестная команда session: $1"
+  ],
+  [
+   "^unknown tools command: (.*)$",
+   "неизвестная команда tools: $1"
+  ],
+  [
+   "^unknown output format: (.*) \\(text, json, yaml\\)$",
+   "неизвестный формат вывода: $1 (text, json, yaml)"
+  ],
+  [
+   "^unknown input format: (.*)$",
+   "неизвестный формат ввода: $1"
+  ],
+  [
+   "^no text given \\(pass text arguments or pipe it on stdin\\)$",
+   "не дан текст (передай аргументы или подай на stdin)"
+  ],
+  [
+   "^no note text given \\(pass text arguments or pipe it on stdin\\)$",
+   "не дан текст записки (передай аргументы или подай на stdin)"
+  ],
+  [
+   "^text is empty$",
+   "текст пуст"
+  ],
+  [
+   "^note text is empty$",
+   "текст записки пуст"
+  ],
+  [
+   "^title is required$",
+   "нужен заголовок (title)"
+  ],
+  [
+   "^unknown mode: (.*) \\(queue, steer\\)$",
+   "неизвестный режим: $1 (queue, steer)"
+  ],
+  [
+   "^cannot connect to (.*)$",
+   "не удалось подключиться к $1"
+  ],
+  [
+   "^timed out after (.*) waiting for the host$",
+   "таймаут $1 с ожидания хоста"
+  ],
+  [
+   "^host closed the socket$",
+   "хост закрыл сокет"
+  ],
+  [
+   "^host sent a non-JSON frame: (.*)$",
+   "хост прислал не-JSON кадр: $1"
+  ],
+  [
+   "^cannot parse input as json: (.*)$",
+   "не удалось разобрать ввод как json: $1"
+  ],
+  [
+   "^cannot parse input as yaml: (.*)$",
+   "не удалось разобрать ввод как yaml: $1"
+  ],
+  [
+   "^PyYAML is not installed; use -o json$",
+   "PyYAML не установлен; используй -o json"
+  ],
+  [
+   "^PyYAML is not installed; use -i json$",
+   "PyYAML не установлен; используй -i json"
+  ],
+  [
+   "^(.+) needs a value$",
+   "$1 требует значение"
+  ],
+  [
+   "^tool arguments must be a mapping, got (.*)$",
+   "аргументы инструмента должны быть mapping, получено $1"
+  ],
+  [
+   "^(.+) must be a mapping, got (.*)$",
+   "$1 должен быть mapping, получено $2"
+  ],
+  [
+   "^bad --max: (.*)$",
+   "плохой --max: $1"
+  ],
+  [
+   "^bad --timeout: (.*)$",
+   "плохой --timeout: $1"
+  ],
+  [
+   "^cannot send request: (.*)$",
+   "не удалось отправить запрос: $1"
+  ],
+  [
+   "^no help for (.*)$",
+   "нет справки для $1"
+  ],
+  [
+   "^cannot create attachments directory (.*): (.*)$",
+   "не удалось создать каталог вложений $1: $2"
+  ]
+ ]
+}
