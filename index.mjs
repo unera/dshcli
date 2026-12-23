@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 /** Stable Loader identity; must equal the package name so bundle rows agree. */
 export const name = 'dshcli'
 
-export const VERSION = '0.5.0'
+export const VERSION = '0.6.0'
 
 /** Services the dispatcher touches; every one must be declared here. */
 export const inject = {
@@ -36,6 +36,8 @@ export const inject = {
   systemPrompt: null,
   workspaceController: null,
   workspaceRegistry: null,
+  shellEnv: null,
+  permissionPresets: null,
 }
 
 export const Config = z.object({
@@ -149,6 +151,27 @@ function stateOf (item) {
   if (item?.running) return 'run'
   if (item?.agentAvailable) return 'ok'
   return 'cold'
+}
+
+/** Map the host permission preset name to a dshcli access level. */
+export function accessForPresetName (presetName) {
+  if (presetName === 'read-only') return 'ro'
+  if (presetName === 'workspace-write') return 'rw'
+  if (presetName === 'danger-full-access') return 'full'
+  // Unknown/custom presets: treat as read-only unless the name says otherwise.
+  if (typeof presetName === 'string') {
+    if (presetName.includes('full')) return 'full'
+    if (presetName.includes('write')) return 'rw'
+    if (presetName.includes('read')) return 'ro'
+  }
+  return 'ro'
+}
+
+/** Validate an access level coming from a request; empty means full (the socket owner). */
+export function normalizeAccessLevel (value) {
+  if (value === undefined || value === null || value === '') return 'full'
+  if (value === 'ro' || value === 'rw' || value === 'full') return value
+  throw new RpcError('bad-request', `access must be "ro", "rw" or "full", got ${JSON.stringify(value)}`)
 }
 
 /**
@@ -645,6 +668,56 @@ export function createDispatcher (ctx, options = {}) {
   }
 
 
+  const ACCESS_RANK = { ro: 0, rw: 1, full: 2 }
+  const READ_ACTIONS = new Set(['session_list', 'session_show', 'session_search', 'session_page', 'session_attachment', 'prompt_get', 'tool_list', 'tool_describe'])
+  const WRITE_ACTIONS = new Set(['session_message', 'session_note', 'session_cancel', 'session_rename', 'session_archive'])
+
+  async function enforceAccess (action, args, context) {
+    const access = context.access ?? 'full'
+    if (access === 'full') return
+    if (READ_ACTIONS.has(action)) {
+      if (ACCESS_RANK[access] < ACCESS_RANK.ro) throw new RpcError('forbidden', `${action} requires access "ro"`)
+      return
+    }
+    if (action === 'session_create' || action === 'session_unarchive') {
+      throw new RpcError('forbidden', `${action} requires access "full" (caller has "${access}")`)
+    }
+    if (WRITE_ACTIONS.has(action)) {
+      if (ACCESS_RANK[access] < ACCESS_RANK.rw) {
+        throw new RpcError('forbidden', `${action} requires access "rw" or "full" (caller has "${access}")`)
+      }
+      const target = await resolveSessionId(args.sessionId ?? args.session)
+      if (context.callerSession === null || context.callerSession === '') {
+        throw new RpcError('forbidden', `${action} on a session requires access "full" when the caller session is unknown`)
+      }
+      if (target !== context.callerSession) {
+        throw new RpcError('forbidden', `${action} on another session requires access "full"`)
+      }
+      return
+    }
+    if (action === 'tool_call') {
+      if (ACCESS_RANK[access] < ACCESS_RANK.rw) {
+        throw new RpcError('forbidden', 'tool_call requires access "rw" or "full"')
+      }
+      if (args.sessionId === undefined && args.session === undefined) {
+        throw new RpcError('forbidden', 'unscoped tool_call requires access "full"')
+      }
+      const target = await resolveSessionId(args.sessionId ?? args.session)
+      if (context.callerSession === null || context.callerSession === '' || target !== context.callerSession) {
+        throw new RpcError('forbidden', 'tool_call on another session requires access "full"')
+      }
+      return
+    }
+    throw new RpcError('forbidden', `${action} requires access "full"`)
+  }
+
+  async function runAction (action, args, context = {}) {
+    const params = args === null || typeof args !== 'object' || Array.isArray(args) ? {} : args
+    const effective = { access: 'full', callerSession: null, ...context }
+    await enforceAccess(action, params, effective)
+    return ACTIONS[action](params, effective)
+  }
+
   const TOOL_SPECS = {
     session_list: {
       description: 'List DSH sessions (id, state run/ok/cold, title, cwd, projections).',
@@ -744,7 +817,7 @@ export function createDispatcher (ctx, options = {}) {
     return { ref: decodeURIComponent(match[1]), kind: match[2] ?? 'summary' }
   }
 
-  async function collectHistory (sessionId) {
+  async function collectHistory (sessionId, context = {}) {
     const chunks = []
     let through
     let before
@@ -752,7 +825,7 @@ export function createDispatcher (ctx, options = {}) {
       const params = { sessionId, maxMessages: 200 }
       if (through !== undefined) params.throughSeq = through
       if (before !== undefined) params.beforeSeq = before
-      const page = await ACTIONS.session_page(params)
+      const page = await runAction('session_page', params, context)
       const records = Array.isArray(page?.records) ? page.records : []
       if (through === undefined && page?.cursor !== undefined && page?.cursor !== null) through = page.cursor
       chunks.push(records)
@@ -768,19 +841,19 @@ export function createDispatcher (ctx, options = {}) {
     return records
   }
 
-  async function readResource (params) {
+  async function readResource (params, context = {}) {
     const { ref, kind } = parseSessionUri(params?.uri)
     const sessionId = await resolveSessionId(ref)
     const uri = params.uri
     if (kind === 'prompt') {
-      const value = await ACTIONS.prompt_get({ sessionId })
+      const value = await runAction('prompt_get', { sessionId }, context)
       return { contents: [{ uri, mimeType: 'text/plain', text: value.prompt ?? '' }] }
     }
     if (kind === 'history') {
-      const records = await collectHistory(sessionId)
+      const records = await collectHistory(sessionId, context)
       return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify({ sessionId, records }) }] }
     }
-    const value = await ACTIONS.session_show({ sessionId })
+    const value = await runAction('session_show', { sessionId }, context)
     return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(value.item ?? value) }] }
   }
 
@@ -803,7 +876,7 @@ export function createDispatcher (ctx, options = {}) {
     const args = params.arguments === undefined || params.arguments === null ? {} : params.arguments
     if (typeof args !== 'object' || Array.isArray(args)) throw new RpcError('bad-request', 'tool arguments must be an object')
     try {
-      const value = await ACTIONS[toolName](args, context)
+      const value = await runAction(toolName, args, context)
       return {
         content: [{ type: 'text', text: JSON.stringify(value ?? null) }],
         structuredContent: value ?? null,
@@ -881,7 +954,7 @@ export function createDispatcher (ctx, options = {}) {
         ],
       }
     }
-    if (method === 'resources/read') return await readResource(p)
+    if (method === 'resources/read') return await readResource(p, context)
     if (method === 'resources/subscribe') {
       const { ref } = parseSessionUri(p.uri)
       const sessionId = await resolveSessionId(ref)
@@ -904,8 +977,8 @@ export function createDispatcher (ctx, options = {}) {
         events: EVENTS,
       }
     }
-    if (Object.hasOwn(LEGACY_METHODS, method)) return await ACTIONS[LEGACY_METHODS[method]](p, context)
-    if (Object.hasOwn(ACTIONS, method)) return await ACTIONS[method](p, context)
+    if (Object.hasOwn(LEGACY_METHODS, method)) return await runAction(LEGACY_METHODS[method], p, context)
+    if (Object.hasOwn(ACTIONS, method)) return await runAction(method, p, context)
     throw new RpcError('unknown-method', `unknown method: ${method}`)
   }
 }
@@ -1005,11 +1078,11 @@ function renderTranscript (events, saved, showReasoning, showAll, headerTitle) {
  * same dispatcher the socket and CLI use.
  * @param dispatch - the host dispatcher from {@link createDispatcher}.
  */
-export function createCliTool (dispatch) {
-  async function invoke (toolName, args, exec) {
-    const response = await dispatch('tools/call', { name: toolName, arguments: args }, {
-      signal: exec?.signal ?? new AbortController().signal,
-    })
+export function createCliTool (dispatch, options = {}) {
+  const accessForAgent = typeof options.accessForAgent === 'function' ? options.accessForAgent : () => 'full'
+
+  async function invoke (toolName, args, toolContext) {
+    const response = await dispatch('tools/call', { name: toolName, arguments: args }, toolContext)
     if (response && response.isError === true) {
       const structured = response.structuredContent || {}
       throw new Error(`${structured.code || 'error'}: ${structured.message || 'tool call failed'}`)
@@ -1058,6 +1131,11 @@ export function createCliTool (dispatch) {
       const command = typeof args?.command === 'string' ? args.command : ''
       if (command === '') throw new Error('bad-request: command is required')
       const callerSession = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+      const toolContext = {
+        signal: exec?.signal ?? new AbortController().signal,
+        access: exec?.agent === undefined ? 'full' : accessForAgent(exec.agent),
+        callerSession,
+      }
       const explicit = typeof args.session === 'string' && args.session.trim() !== '' ? args.session.trim() : null
       const sessionRef = explicit ?? callerSession
       const needSession = () => {
@@ -1066,68 +1144,68 @@ export function createCliTool (dispatch) {
       }
       let result
       if (command === 'ls') {
-        result = await invoke('session_list', {}, exec)
+        result = await invoke('session_list', {}, toolContext)
       } else if (command === 'show') {
-        result = await invoke('session_show', { sessionId: needSession() }, exec)
+        result = await invoke('session_show', { sessionId: needSession() }, toolContext)
       } else if (command === 'new') {
         const params = {}
         if (typeof args.title === 'string' && args.title.trim() !== '') params.title = args.title.trim()
         if (typeof args.cwd === 'string' && args.cwd !== '') params.cwd = args.cwd
         if (typeof args.preset === 'string' && args.preset !== '') params.agentPreset = args.preset
         if (typeof args.workspace === 'string' && args.workspace !== '') params.workspaceId = args.workspace
-        result = await invoke('session_create', params, exec)
+        result = await invoke('session_create', params, toolContext)
       } else if (command === 'rename') {
         const title = typeof args.title === 'string' ? args.title.trim() : ''
         if (title === '') throw new Error('bad-request: title is required')
-        result = await invoke('session_rename', { sessionId: needSession(), title }, exec)
+        result = await invoke('session_rename', { sessionId: needSession(), title }, toolContext)
       } else if (command === 'message' || command === 'steer') {
         const text = typeof args.text === 'string' ? args.text : ''
         if (text.trim() === '') throw new Error('bad-request: text is required')
         const mode = command === 'steer' ? 'steer' : (args.mode === 'steer' ? 'steer' : 'queue')
-        result = await invoke('session_message', { sessionId: needSession(), text, mode }, exec)
+        result = await invoke('session_message', { sessionId: needSession(), text, mode }, toolContext)
       } else if (command === 'note') {
         const text = typeof args.text === 'string' ? args.text : ''
         if (text.trim() === '') throw new Error('bad-request: text is required')
         const params = { sessionId: needSession(), text }
         if (args.wake === false) params.wake = false
-        result = await invoke('session_note', params, exec)
+        result = await invoke('session_note', params, toolContext)
       } else if (command === 'cancel') {
-        result = await invoke('session_cancel', { sessionId: needSession() }, exec)
+        result = await invoke('session_cancel', { sessionId: needSession() }, toolContext)
       } else if (command === 'archive') {
         const params = { sessionId: needSession() }
         if (args.stop === true) params.stopActivity = true
-        result = await invoke('session_archive', params, exec)
+        result = await invoke('session_archive', params, toolContext)
       } else if (command === 'unarchive') {
-        result = await invoke('session_unarchive', { sessionId: needSession() }, exec)
+        result = await invoke('session_unarchive', { sessionId: needSession() }, toolContext)
       } else if (command === 'search') {
         const query = typeof args.query === 'string' ? args.query : ''
         if (query.trim() === '') throw new Error('bad-request: query is required')
-        result = await invoke('session_search', { query }, exec)
+        result = await invoke('session_search', { query }, toolContext)
       } else if (command === 'prompt') {
         const params = {}
         if (explicit !== null) params.sessionId = explicit
         else if (args.sections === true && callerSession !== null) params.sessionId = callerSession
-        result = await invoke('prompt_get', params, exec)
+        result = await invoke('prompt_get', params, toolContext)
       } else if (command === 'tools_list') {
         const params = {}
         if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
-        result = await invoke('tool_list', params, exec)
+        result = await invoke('tool_list', params, toolContext)
       } else if (command === 'tools_show') {
         const name = typeof args.name === 'string' ? args.name : ''
         if (name === '') throw new Error('bad-request: name is required')
         const params = { name }
         if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
-        result = await invoke('tool_describe', params, exec)
+        result = await invoke('tool_describe', params, toolContext)
       } else if (command === 'tools_call') {
         const name = typeof args.name === 'string' ? args.name : ''
         if (name === '') throw new Error('bad-request: name is required')
         const toolArgs = args.arguments === undefined || args.arguments === null ? {} : args.arguments
         const params = { name, arguments: toolArgs }
         if (sessionRef !== null && sessionRef !== '') params.sessionId = sessionRef
-        result = await invoke('tool_call', params, exec)
+        result = await invoke('tool_call', params, toolContext)
       } else if (command === 'cat') {
         const ref = needSession()
-        const shown = await invoke('session_show', { sessionId: ref }, exec)
+        const shown = await invoke('session_show', { sessionId: ref }, toolContext)
         const item = shown?.item || {}
         const sessionId = item.sessionId || ref
         const maxMessages = Number.isInteger(args.max) && args.max > 0 ? args.max : 200
@@ -1138,7 +1216,7 @@ export function createCliTool (dispatch) {
           const params = { sessionId, maxMessages }
           if (through !== undefined) params.throughSeq = through
           if (before !== undefined) params.beforeSeq = before
-          const page = await invoke('session_page', params, exec)
+          const page = await invoke('session_page', params, toolContext)
           const records = Array.isArray(page?.records) ? page.records : []
           if (through === undefined && page?.cursor !== undefined && page?.cursor !== null) through = page.cursor
           chunks.push(records)
@@ -1279,8 +1357,17 @@ export function createSocketServer (ctx, options = {}) {
         let result
         try {
           const params = request.params === undefined || request.params === null ? {} : request.params
+          const meta = params && typeof params === 'object' && params._meta && typeof params._meta === 'object'
+            ? params._meta.dshcli
+            : undefined
+          const access = normalizeAccessLevel(meta && typeof meta === 'object' ? meta.access : undefined)
+          const callerSession = meta && typeof meta === 'object' && typeof meta.session === 'string' && meta.session.trim() !== ''
+            ? meta.session.trim()
+            : null
           result = await dispatch(method, params, {
             signal: controller.signal,
+            access,
+            callerSession,
             subscribeEvents (events) { for (const event of events) interests.add(event) },
             subscribeResource (uri, sessionId) { resources.set(uri, sessionId) },
             unsubscribeResource (uri) { resources.delete(uri) },
@@ -1475,9 +1562,34 @@ export function apply (ctx, config = {}) {
     },
   }), `${name}: prompt section`)
 
+  const accessForAgent = (agent) => {
+    try {
+      const service = ctx.permissionPresets
+      if (service && agent && typeof service.current === 'function') {
+        const preset = service.current(agent.session)
+        if (typeof preset === 'string' && preset !== '') return accessForPresetName(preset)
+      }
+    } catch {}
+    return 'full'
+  }
+
+  // Shell tools get DSH_ACCESS from the session's permission preset; the CLI and
+  // any script it runs forward it to the socket as _meta.dshcli.access.
+  ctx.effect(() => ctx.shellEnv.register({
+    name: 'dshcli-access',
+    variables: {
+      DSH_ACCESS: { description: 'Access level for the dshcli CLI/MCP gateway (ro, rw or full), derived from the session permission preset.' },
+    },
+    resolve: (execution) => {
+      const agent = execution?.agent
+      if (agent === undefined || agent === null) return {}
+      return { DSH_ACCESS: accessForAgent(agent) }
+    },
+  }), `${name}: shell env`)
+
   // Model-facing tool: the CLI command set as one native DSH tool.
   ctx.effect(() => {
-    const dispose = ctx.tools.register(createCliTool(server.dispatch))
+    const dispose = ctx.tools.register(createCliTool(server.dispatch, { accessForAgent }))
     return () => { try { dispose() } catch {} }
   }, `${name}: tool`)
 
@@ -1492,4 +1604,4 @@ export function apply (ctx, config = {}) {
   }), `${name}: service`)
 }
 
-export default Object.freeze({ name, inject, apply, Config, VERSION, EVENTS, RpcError, resolveSocketPath, createDispatcher, createSocketServer, createCliTool, CLI_TOOL_NAME })
+export default Object.freeze({ name, inject, apply, Config, VERSION, EVENTS, RpcError, resolveSocketPath, createDispatcher, createSocketServer, createCliTool, CLI_TOOL_NAME, accessForPresetName, normalizeAccessLevel })

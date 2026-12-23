@@ -5,6 +5,20 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-23
+### Added
+- Access levels: `DSH_ACCESS=ro|rw|full` is exported to shell tools from the session
+  permission preset (`read-only` → `ro`, `workspace-write` → `rw`, `danger-full-access` →
+  `full`) and forwarded by the CLI in `_meta.dshcli.access` together with
+  `DSH_SESSION_ID`; the native `dshcli` tool derives the level in-process from `exec.agent`.
+- Enforcement in the dispatcher (`tools/call`, legacy aliases, `resources/read`,
+  `dshcli/watch`): `ro` is read-only; `rw` adds `session_message`/`session_note`/
+  `session_cancel`/`session_rename`/`session_archive` and `tool_call` only for the caller's
+  own session; `full` adds `session_create`, foreign-session operations, `session_unarchive`
+  and unscoped `tool_call`. Denials are `forbidden` errors. Requests without `_meta` default
+  to `full`.
+- README: the three access-level lists.
+
 ## [0.5.0] - 2026-12-23
 ### Added
 - Session archive and restore: `dshcli session archive <session> [--stop]` and

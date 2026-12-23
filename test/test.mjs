@@ -17,6 +17,8 @@ const calls = []
 const emitted = []
 const extraEvents = []
 const registeredTools = []
+let currentPreset = 'danger-full-access'
+const shellEnvContributors = []
 const archivedIds = new Set()
 
 const fakeAgent = {
@@ -164,6 +166,8 @@ const ctx = {
   systemPrompt,
   workspaceController,
   workspaceRegistry: { get archivedSessionIds () { return [...archivedIds] } },
+  permissionPresets: { current: () => currentPreset },
+  shellEnv: { register (contributor) { shellEnvContributors.push(contributor); return () => {} } },
   tools,
   sessionController,
   agents: { get: (id) => (id === 'session-aaa' ? fakeAgent : undefined) },
@@ -205,7 +209,7 @@ function connect () {
         } else pendingFrames.push(frame)
       })
       // Legacy-shaped view over the JSON-RPC 2.0 (MCP) wire.
-      const request = (method, params = {}) => new Promise((done) => {
+      const request = (method, params = {}, meta) => new Promise((done) => {
         const id = String(nextId++)
         outstanding.set(id, {
           resolve: (frame) => {
@@ -217,7 +221,8 @@ function connect () {
             }
           },
         })
-        socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+        const wireParams = meta === undefined ? params : { ...params, _meta: { dshcli: meta } }
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params: wireParams }) + '\n')
       })
       resolve({ socket, request, frames: pendingFrames, close: () => socket.end() })
     })
@@ -511,6 +516,72 @@ try {
   const listAfter = await c.request('session.list')
   assert.equal(listAfter.result.items[0].archived, false)
 
+  // ---- access levels (DSH_ACCESS) ----
+  const contributor = shellEnvContributors.find(c => c.name === 'dshcli-access')
+  assert.ok(contributor, 'shellEnv contributor registered')
+  assert.ok(contributor.variables.DSH_ACCESS)
+  currentPreset = 'danger-full-access'
+  assert.deepEqual(contributor.resolve({ agent: fakeAgent }), { DSH_ACCESS: 'full' })
+  currentPreset = 'workspace-write'
+  assert.deepEqual(contributor.resolve({ agent: fakeAgent }), { DSH_ACCESS: 'rw' })
+  currentPreset = 'read-only'
+  assert.deepEqual(contributor.resolve({ agent: fakeAgent }), { DSH_ACCESS: 'ro' })
+  assert.deepEqual(contributor.resolve({}), {}, 'no agent: no variable')
+  currentPreset = 'danger-full-access'
+
+  async function toolCallWith (name, args, meta) {
+    const frame = await c.request('tools/call', { name, arguments: args }, meta)
+    assert.equal(frame.ok, true, `tools/call ${name} protocol ok`)
+    return frame.result
+  }
+
+  const roList = await toolCallWith('session_list', {}, { access: 'ro' })
+  assert.equal(roList.isError, false)
+  const roPrompt = await toolCallWith('prompt_get', {}, { access: 'ro' })
+  assert.equal(roPrompt.isError, false)
+  const roMessage = await toolCallWith('session_message', { sessionId: 'session-aaa', text: 'x' }, { access: 'ro' })
+  assert.equal(roMessage.isError, true)
+  assert.equal(roMessage.structuredContent.code, 'forbidden')
+  const roCreate = await toolCallWith('session_create', { title: 'X' }, { access: 'ro' })
+  assert.equal(roCreate.isError, true)
+  assert.equal(roCreate.structuredContent.code, 'forbidden')
+  const roResource = await c.request('resources/read', { uri: 'dshcli://session/aaa' }, { access: 'ro' })
+  assert.equal(roResource.ok, true, 'resources/read allowed at ro')
+  const roLegacy = await c.request('session.create', { title: 'X' }, { access: 'ro' })
+  assert.equal(roLegacy.ok, false, 'legacy method also enforced')
+  assert.equal(roLegacy.error.code, 'forbidden')
+
+  // rw: writes only to the caller's own session.
+  calls.length = 0
+  const rwMeta = { access: 'rw', session: 'session-aaa' }
+  const rwOwn = await toolCallWith('session_message', { sessionId: 'session-aaa', text: 'своя' }, rwMeta)
+  assert.equal(rwOwn.isError, false, 'rw may message its own session')
+  fakeAgent.inbox.nextTurn.length = 0
+  const rwNote = await toolCallWith('session_note', { sessionId: 'session-aaa', text: 'заметка', wake: false }, rwMeta)
+  assert.equal(rwNote.isError, false, 'rw may note its own session')
+  const rwRename = await toolCallWith('session_rename', { sessionId: 'session-aaa', title: 'Новое' }, rwMeta)
+  assert.equal(rwRename.isError, false, 'rw may rename its own session')
+  const rwForeign = await toolCallWith('session_message', { sessionId: 'session-bbb', text: 'чужая' }, rwMeta)
+  assert.equal(rwForeign.isError, true, 'rw may not touch a foreign session')
+  assert.equal(rwForeign.structuredContent.code, 'forbidden')
+  assert.equal(calls.some(x => x.prompt && x.prompt.sessionId === 'session-bbb'), false)
+  const rwCreate = await toolCallWith('session_create', { title: 'X' }, rwMeta)
+  assert.equal(rwCreate.isError, true)
+  assert.equal(rwCreate.structuredContent.code, 'forbidden')
+  const rwToolOwn = await toolCallWith('tool_call', { name: 'echo', arguments: { text: 'hi' }, sessionId: 'session-aaa' }, rwMeta)
+  assert.equal(rwToolOwn.isError, false, 'rw may call tools inside its own session')
+  const rwToolGlobal = await toolCallWith('tool_call', { name: 'echo', arguments: { text: 'hi' } }, rwMeta)
+  assert.equal(rwToolGlobal.isError, true, 'unscoped tool_call needs full')
+  assert.equal(rwToolGlobal.structuredContent.code, 'forbidden')
+  const rwToolForeign = await toolCallWith('tool_call', { name: 'echo', arguments: { text: 'hi' }, sessionId: 'session-bbb' }, rwMeta)
+  assert.equal(rwToolForeign.isError, true, 'tool_call on a foreign session needs full')
+  const rwNoCaller = await toolCallWith('session_message', { sessionId: 'session-aaa', text: 'x' }, { access: 'rw' })
+  assert.equal(rwNoCaller.isError, true, 'rw without a caller session cannot write')
+  assert.equal(rwNoCaller.structuredContent.code, 'forbidden')
+  const badAccess = await c.request('session.list', {}, { access: 'god' })
+  assert.equal(badAccess.ok, false)
+  assert.equal(badAccess.error.code, 'bad-request')
+
   // ---- native model-facing tool `dshcli` ----
   const dshcliTool = registeredTools.find(t => t.name === 'dshcli')
   assert.ok(dshcliTool, 'dshcli tool registered')
@@ -585,6 +656,17 @@ try {
     .then(() => null, error => error)
   // tool_call resolves with isError result normally; unknown session resolves as isError result, not reject
   assert.ok(failedCall === null || failedCall instanceof Error)
+
+  // Native tool derives its level from the session permission preset, not env.
+  currentPreset = 'read-only'
+  const toolRoErr = await dshcliTool.execute({ command: 'message', text: 'x' }, execCtx).then(() => null, error => error)
+  assert.ok(toolRoErr instanceof Error && toolRoErr.message.includes('forbidden'), 'read-only agent cannot message via tool')
+  currentPreset = 'workspace-write'
+  const toolRw = await dshcliTool.execute({ command: 'note', text: 'своя', wake: false }, execCtx)
+  assert.ok(toolRw.result, 'workspace-write agent may note its own session')
+  const toolRwCreateErr = await dshcliTool.execute({ command: 'new', title: 'X' }, execCtx).then(() => null, error => error)
+  assert.ok(toolRwCreateErr instanceof Error && toolRwCreateErr.message.includes('forbidden'), 'workspace-write agent cannot create sessions')
+  currentPreset = 'danger-full-access'
 
   const methods = await c.request('methods')
   assert.ok(methods.result.tools.includes('session_message'))

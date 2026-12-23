@@ -185,6 +185,45 @@ dshcli rpc dshcli/status
 dshcli help session new
 ```
 
+## Access levels (`DSH_ACCESS`)
+
+Operations are split into three cooperative access levels. The plugin registers a `shellEnv`
+contributor that exports **`DSH_ACCESS`** (`ro` | `rw` | `full`) to shell tools from the calling
+session's permission preset: `read-only` → `ro`, `workspace-write` → `rw`,
+`danger-full-access` → `full` (other presets are classified by name; an unknown host without a
+permission settings service defaults to `full`). The CLI forwards `DSH_ACCESS` and
+`DSH_SESSION_ID` in every request as `_meta: { dshcli: { access, session } }`; the native
+`dshcli` tool derives the level in-process from `exec.agent`'s session preset (the environment
+is not consulted). Requests without `_meta` default to `full` (the socket owner).
+
+The dispatcher enforces the level for `tools/call`, legacy method aliases, `resources/read` and
+`dshcli/watch`; a denial is a `forbidden` error (`dshcli: forbidden: …`). This is cooperative,
+not a security boundary: any process with access to the socket (same uid, owner token) can
+send `full` itself.
+
+**`ro` — read-only.** Everything that only reads:
+- `ping`, `dshcli/status`, `tools/list`, `prompts/list`;
+- `session_list`, `session_show`, `session_search`, `session_page`, `session_attachment`;
+- `prompt_get`, `tool_list`, `tool_describe`;
+- `resources/list`, `resources/templates/list`, `resources/read`,
+  `resources/subscribe`/`unsubscribe`, `dshcli/watch` (hook events);
+- CLI: `ls`, `session show`, `session search`, `cat` (incl. `--attachments`), `prompt`,
+  `tools list`, `tools show`, `watch`, `ping`, `rpc` to the methods above, `completion`.
+
+**`rw` — the `ro` list plus changes in YOUR OWN session** (the target must equal the caller
+session from `DSH_SESSION_ID` / `_meta.session`):
+- `session_message`, `session_note`, `session_cancel`, `session_rename`, `session_archive` —
+  own session only;
+- `tool_call` — only with `sessionId` bound to the caller's own session (the call then runs
+  under that agent's permission preset and tool policies).
+
+**Not allowed at `rw`; only `full`:** `session_create`; any `message` / `note` / `rename` /
+`cancel` / `archive` on another session; `session_unarchive`; `tool_call` on another session or
+without a session (the global unscoped root).
+
+**`full` — everything:** the whole `ro` and `rw` surface, `session_create`, operations on any
+session, `session_unarchive`, `tool_call` with any session or unscoped.
+
 ## Native model-facing tool `dshcli`
 
 The plugin registers one tool in `ctx.tools` — the same command set as the CLI, in-process,
@@ -289,7 +328,7 @@ same events as `notifications/dshcli/event` frames (`session.created`, `session.
 ```sh
 npm install
 node test/test.mjs            # plugin protocol + MCP surface + native tool (fake ctx)
-python3 test/cli_test.py      # CLI end-to-end + dshcli mcp bridge against a fake host (~200 checks)
+python3 test/cli_test.py      # CLI end-to-end + dshcli mcp bridge + access levels against a fake host (~220 checks)
 node test/serve-fake.mjs /tmp/x.sock   # fake host for manual CLI experiments
 ```
 

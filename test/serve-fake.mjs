@@ -31,6 +31,8 @@ const items = [
   { sessionId: 'session-bbb', updatedAt: 1, running: true, agentAvailable: true, blank: false, cwd: '/var/tmp', projections: { asOfSeq: 3, values: { title: 'Beta' } } },
 ]
 const registeredTools = []
+let currentPreset = 'danger-full-access'
+const shellEnvContributors = []
 const archivedIds = new Set()
 const workspaceController = {
   async archiveSession (request) {
@@ -146,6 +148,8 @@ const ctx = {
   systemPrompt,
   workspaceController,
   workspaceRegistry: { get archivedSessionIds () { return [...archivedIds] } },
+  permissionPresets: { current: () => currentPreset },
+  shellEnv: { register (contributor) { shellEnvContributors.push(contributor); return () => {} } },
   tools,
   sessionController,
   agents: { get: (id) => (id === 'session-aaa' ? fakeAgent : undefined) },
